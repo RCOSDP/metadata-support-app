@@ -1,10 +1,8 @@
 """
-CurateGPT Extractors.
+LLM による項目の抽出。
 
-These handle connections to (remote or local) LLMs,
-and can also extract structured objects from text.
-
-* Base class: :class:`Extractor`
+* :class:`Extractor`・:class:`BasicExtractor`: CurateGPT から引き継いだ基底クラスと、項目の抽出のプロンプト
+* `bedrock_extractor.BedrockExtractor`: Amazon Bedrock の Claude を呼び出す
 """
 
 from .basic_extractor import BasicExtractor

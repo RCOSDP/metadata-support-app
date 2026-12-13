@@ -77,7 +77,7 @@ class Extractor(ABC):
         :return:
         """
 
-    @property
+    @property  # pragma: no cover
     def model(self):
         """
         Get the model
@@ -92,11 +92,11 @@ class Extractor(ABC):
             self._model = model
         return self._model
 
-    @property
+    @property  # pragma: no cover
     def schemaview(self) -> SchemaView:
         return self.schema_proxy.schemaview
 
-    @property
+    @property  # pragma: no cover
     def pydantic_root_model(self) -> BaseModel:
         return self.schema_proxy.pydantic_root_model
 

@@ -1,0 +1,71 @@
+# 外部リポジトリ（外部データの検索対象）の設定
+#
+# アプリと、外部データの事前取得のコマンド（python -m metadata_support.app.custom.oai_preload）は、
+# 起動時にこのファイルを読む。変更したら、反映の前に次のコマンドで設定に誤りがないかを確かめること。
+# リポジトリの追加や対象の切り替えをした場合は、同梱の設定を確かめるテスト（test_shipped_config_*）も合わせて直す。
+#
+#   uv run pytest tests/test_b4_external_repositories.py
+#
+# 設定に誤りがあると、事前取得のコマンドはエラーで終了し、アプリは画面を開いたときにエラーになる
+# （生成はできない）。誤りの内容は実行ログに出す（EXTERNAL_REPOS_CONFIG_ERROR）。
+#
+# 1 件のリポジトリを [[repositories]] のまとまり 1 つで書く。上から順に、画面の「検索対象リポジトリ」に並ぶ。
+#
+# 項目:
+#   key                  内部の名前。英数字・「_」・「-」のみ。ほかのリポジトリと重複させない。
+#                        ログ・生成記録（evidence.json）・事前取得の保存ファイル名（records_{key}.json・status_{key}.json）・
+#                        レコード ID（{key}:{OAI の識別子}）に使う
+#   display_name         画面に表示する名前（省略時は key と同じ）
+#   label                画面で、名前の後ろに括弧で表示する説明（省略すると、名前だけを表示する）
+#   method               取得・検索の方法。次のいずれか
+#                          oai_pmh   … タスクの起動時に OAI-PMH で全件取得し、生成のたびに BM25 で検索する
+#                          jdcat_api … JDCat の検索 API で、生成のたびに検索する（JDCat 専用。key は JDCAT とし、1 件だけ書ける）
+#   url                  OAI-PMH のベース URL（jdcat_api では、検索で見つけたレコードの取得に使う）
+#   metadata_prefix      OAI-PMH のメタデータ形式。oai_dc／jpcoar_1.0／jpcoar_2.0 のいずれか。
+#                        リポジトリが対応している形式は、url の後ろに ?verb=ListMetadataFormats を付けて開くと分かる
+#   search_url           jdcat_api のときだけ書く。JDCat の検索 API の URL
+#   enabled              false にすると、画面に出さず、取得も検索もしない（省略時は true）
+#   extract_survey_name  true にすると、このリポジトリを検索対象に選んだとき、論文から調査名を抽出して
+#                        検索語に加える（省略時は false）
+#
+# 対応していないもの（コードの修正が必要）：上の 3 形式以外のメタデータ形式、OAI-PMH 以外の API で検索する
+# リポジトリ（JDCat を除く）。
+
+[[repositories]]
+key = "JDCAT"
+label = "人文学・社会科学データカタログ"
+method = "jdcat_api"
+url = "https://jdcat.jsps.go.jp/oai"
+metadata_prefix = "jpcoar_1.0"
+search_url = "https://jdcat.jsps.go.jp/api/records/"
+enabled = true
+extract_survey_name = true
+
+[[repositories]]
+key = "JGSSDDS"
+label = "JGSSデータダウンロードシステム"
+method = "oai_pmh"
+url = "https://jgssdds.repo.nii.ac.jp//oai"
+metadata_prefix = "jpcoar_1.0"
+enabled = true
+extract_survey_name = false
+
+[[repositories]]
+key = "RUDA"
+label = "立教大学データアーカイブ"
+method = "oai_pmh"
+url = "https://ruda.repo.nii.ac.jp/oai"
+metadata_prefix = "jpcoar_2.0"
+enabled = true
+extract_survey_name = false
+
+[[repositories]]
+key = "CSRDA"
+# 画面では、データアーカイブの名称（SSJDA）で表示する。内部の名前は CSRDA のまま
+display_name = "SSJDA"
+label = "東京大学社会科学研究所データアーカイブ"
+method = "oai_pmh"
+url = "https://ssjda.iss.u-tokyo.ac.jp/Direct/oai2/"
+metadata_prefix = "oai_dc"
+enabled = true
+extract_survey_name = true

@@ -83,7 +83,8 @@ class BasicExtractor(Extractor):
 - Textがある場合は必ず生成してください。Textがあるのに該当なしと回答するのは誤りです。
 - 回答はJSON形式のみとし、前置きや説明文は含めないでください。
 - Textに情報が無く、参考例に「{target_class}」の項目がある場合は必ずその値をそのまま生成してください。参考例はこの場合以外では利用しません。
-- 参考例が複数ある場合は、下記「調査名」と最も近いタイトルを持つ参考例を優先してください。"""
+- 参考例が複数ある場合は、下記「調査名」と最も近いタイトルを持つ参考例を優先してください。
+"""
         if rules:
             for rule in rules:
                 prompt += f"- {rule}\n\n"
@@ -97,7 +98,7 @@ class BasicExtractor(Extractor):
 """
         prompt += f"\n## Text:\n{text}\n\n"
         model = self.model
-        logger.info(f"Prompt: {prompt}")
+        logger.debug(f"Prompt: {prompt}")
         response = model.prompt(prompt)
         raw_response = response.text()
         ao = self.deserialize(raw_response)
@@ -136,7 +137,7 @@ class BasicExtractor(Extractor):
 """
         prompt += f"\n## Text:\n{text}\n\n"
         model = self.model
-        logger.info(f"Prompt: {prompt}")
+        logger.debug(f"Prompt: {prompt}")
         response = model.prompt(prompt)
         raw_response = response.text()
         ao = self.deserialize(raw_response)
@@ -168,7 +169,8 @@ class BasicExtractor(Extractor):
                     obj = {}
             return AnnotatedObject(object=obj)
         except Exception as e:
-            match = re.search(r"\{.*\}", text)
+            # 前置きの文章の後に複数行の JSON が続く応答も取り出せるよう、改行をまたいで探す
+            match = re.search(r"\{.*\}", text, re.DOTALL)
             if match:
                 if match.group() != text:
                     return self.deserialize(match.group())
@@ -186,12 +188,12 @@ class BasicExtractor(Extractor):
                 obj = yaml.safe_load_all(text)
             else:
                 obj = yaml.safe_load(text)
-            if isinstance(obj, str):
-                if self.raise_error_if_unparsable:
-                    raise ValueError(f"Could not parse {text}")
-                else:
-                    obj = {}
-            return AnnotatedObject(object=obj)
         except Exception as e:
             logger.warning(f"Could not parse {text} due to {e}")
             return AnnotatedObject(object={})
+        # 解析結果が文字列だけの場合の判定は try の外で行う（中で送出すると、直後の except で捕まえてしまう）
+        if isinstance(obj, str):
+            if self.raise_error_if_unparsable:
+                raise ValueError(f"Could not parse {text}")
+            obj = {}
+        return AnnotatedObject(object=obj)

@@ -12,7 +12,7 @@ import litellm
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "bedrock/jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+DEFAULT_MODEL = "bedrock/jp.anthropic.claude-haiku-5-5"
 DEFAULT_REGION = "ap-northeast-1"
 DEFAULT_LOG_PATH = (
     Path(__file__).resolve().parents[4]
@@ -58,7 +58,8 @@ def generate_japanese_descriptions(
     *,
     model: str = DEFAULT_MODEL,
     aws_region: str = DEFAULT_REGION,
-    max_tokens: int = 8000,
+    # Claude 5.5 は思考（thinking）が既定で有効で、思考のトークンもこの上限に含まれるため余裕を持たせる
+    max_tokens: int = 16000,
     log_path: Path | None = DEFAULT_LOG_PATH,
 ) -> dict[str, dict[str, Any]]:
     """en_data に ja_description を付与した辞書を返す (破壊しない)。
@@ -79,12 +80,12 @@ def generate_japanese_descriptions(
     )
 
     logger.info("Calling %s for %d items", model, len(payload_items))
+    # temperature は指定しない（Claude 5.5 のモデルでは 400 エラーになる）
     resp = litellm.completion(
         model=model,
         messages=[
             {"role": "user", "content": user_prompt},
         ],
-        temperature=0.0,
         max_tokens=max_tokens,
         aws_region_name=aws_region,
     )

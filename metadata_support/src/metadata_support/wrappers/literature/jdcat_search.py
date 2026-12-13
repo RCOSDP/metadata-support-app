@@ -3,10 +3,11 @@
 外部依存は httpx のみ（低レベル） + oai_pmh_wrapper（DDIレコード取得ヘルパー）。
 """
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import httpx
 
+from metadata_support.app.custom.external_repositories import JDCAT_KEY
 from metadata_support.wrappers.literature.oai_pmh_wrapper import (
     OAI_REPOSITORIES,
     fetch_jpcoar_record,
@@ -14,7 +15,9 @@ from metadata_support.wrappers.literature.oai_pmh_wrapper import (
 
 logger = logging.getLogger(__name__)
 
-JDCAT_API_URL = "https://jdcat.jsps.go.jp/api/records/"
+# JDCat の検索 API の URL（config/external_repositories.toml の search_url）。
+# 設定で JDCat を無効にした場合は None になる（そのときアプリは JDCat を検索しない）
+JDCAT_API_URL = OAI_REPOSITORIES.get(JDCAT_KEY, {}).get("search_url")
 
 
 def search_jdcat(
@@ -57,6 +60,8 @@ def search_jdcat_all_pages(
     logger.info("JDCAT_KEYWORD_SEARCH | query=%s | size=%d", query[:100], size)
     all_hits: List[Dict[str, Any]] = []
     page = 1
+    # 取得したページ数（完了のログ用）。max_pages で打ち切ると page は max_pages + 1 になるため、別に数える
+    fetched_pages = 0
     try:
         while page <= max_pages:
             data = search_jdcat(
@@ -67,6 +72,7 @@ def search_jdcat_all_pages(
                 search_type=search_type,
                 timeout=timeout,
             )
+            fetched_pages += 1
             hits = extract_hits(data)
             if not hits:
                 break
@@ -87,7 +93,7 @@ def search_jdcat_all_pages(
         return all_hits
     logger.info(
         "JDCAT_KEYWORD_SEARCH_DONE | query=%s | pages=%d | hits=%d",
-        query[:80], page, len(all_hits),
+        query[:80], fetched_pages, len(all_hits),
     )
     return all_hits
 
@@ -113,14 +119,13 @@ def hits_to_ddi_records(
     戻り値の各レコード:
       {
         "id": OAI識別子,
-        "text": title,  # ベクトル検索等のキー用
         "fields": {項目名: 値, ...},  # jpcoar 1.0 正規化済み
         "source_repository": "JDCAT",
         "source_survey": 検索元クエリ（任意）,
         "title": title,
       }
     """
-    jdcat_config = OAI_REPOSITORIES["JDCAT"]
+    jdcat_config = OAI_REPOSITORIES[JDCAT_KEY]
     jdcat_base_url = jdcat_config["url"]
     metadata_prefix = jdcat_config.get("metadata_prefix", "jpcoar_1.0")
     records: List[Dict[str, Any]] = []
@@ -144,7 +149,6 @@ def hits_to_ddi_records(
             continue
         records.append({
             "id": oai_id,
-            "text": title,
             "fields": fields,
             "source_repository": "JDCAT",
             "source_survey": source_survey,

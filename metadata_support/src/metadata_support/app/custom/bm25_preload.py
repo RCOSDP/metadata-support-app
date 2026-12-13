@@ -1,8 +1,9 @@
 """BM25-based local store for OAI-PMH preloaded records (JGSSDDS/RUDA/CSRDA).
 
-レコードはリポジトリごとに ``records_<REPO>.json`` として保存し、起動時に
-存在するものだけロードする。あるリポジトリの取得が失敗した場合でも、
-他リポジトリのキャッシュを汚さず、次回起動時に未取得分のみ再フェッチできる。
+レコードはリポジトリごとに ``records_<REPO>.json`` として保存し、アプリの起動時に
+存在するものだけロードする。事前取得の結果（全件／一部／取得できず）は
+``status_<REPO>.json`` に保存し、アプリが画面の注意の表示に使う（preload_notice.py）。
+事前取得（oai_preload.py）とアプリは別のプロセスで動くため、これらのファイルで受け渡す。
 """
 
 from __future__ import annotations
@@ -56,8 +57,35 @@ class BM25PreloadStore:
     def _repo_file(self, repo: str) -> str:
         return os.path.join(self.path, f"records_{repo}.json")
 
+    def _status_file(self, repo: str) -> str:
+        return os.path.join(self.path, f"status_{repo}.json")
+
     def has_repo_data(self, repo: str) -> bool:
         return os.path.exists(self._repo_file(repo))
+
+    def clear_repo(self, repo: str) -> None:
+        """リポジトリのレコードと取得結果のファイルを削除する（事前取得の前に、前回の分を残さないため）。"""
+        for path in (self._repo_file(repo), self._status_file(repo)):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def save_status(self, repo: str, status: Dict) -> None:
+        """事前取得の結果（状態・件数・試行回数）を保存する。"""
+        os.makedirs(self.path, exist_ok=True)
+        with open(self._status_file(repo), "w", encoding="utf-8") as f:
+            json.dump(status, f, ensure_ascii=False)
+
+    def load_status(self, repo: str) -> Optional[Dict]:
+        """保存した事前取得の結果を返す。ファイルがない、または読めない場合は None。"""
+        path = self._status_file(repo)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except ValueError as e:
+            logger.warning("BM25_PRELOAD_STATUS_UNREADABLE | repo=%s | path=%s | error=%s", repo, path, e)
+            return None
 
     def load_repo(self, repo: str) -> int:
         path = self._repo_file(repo)
@@ -74,9 +102,6 @@ class BM25PreloadStore:
         with open(self._repo_file(repo), "w", encoding="utf-8") as f:
             json.dump(records, f, ensure_ascii=False, indent=2)
         logger.info("BM25_PRELOAD_SAVE | repo=%s | records=%d", repo, len(records))
-
-    def add_records(self, records: List[Dict]) -> None:
-        self.records.extend(records)
 
     def build_index(self) -> None:
         if not self.records:

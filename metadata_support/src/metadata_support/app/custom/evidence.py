@@ -2,21 +2,24 @@
 
 - ChunkRef: 項目生成に使ったチャンク 1件（テキスト・通番・ファイル・確信度・判定項目）
 - EvidenceBuilder: 項目毎の根拠レコードと実行情報をまとめた dict を構築する
-- EvidenceStore / LocalEvidenceStore: 管理者向け JSON の保存先（S3 等へ差し替え可能）
 - evidence_to_html: UI 表示用 HTML（LLM/PDF 由来のテキストはすべてエスケープ）
 """
 import hashlib
 import html
-import json
 import logging
 import os
-from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
+
+from metadata_support.wrappers.literature.oai_pmh_wrapper import repository_display_name
 
 logger = logging.getLogger(__name__)
 
 NO_VALUE = "該当なし"
+
+# 生成日時・実行 ID に使うタイムゾーン（実行環境の TZ に依存させず、日本時間に固定する）
+JST = ZoneInfo("Asia/Tokyo")
 
 # 根拠の種別
 DERIVATION_DOCUMENT = "document"            # 入力文書のチャンクから生成
@@ -54,7 +57,7 @@ BORROW_NOTES = {
 class ChunkRef(NamedTuple):
     """項目生成に使ったチャンク 1件。
 
-    先頭3要素 (text, doc_chunk_no, source_file) は従来の field_chunks_map のタプルと互換。
+    先頭3要素 (text, doc_chunk_no, source_file) は位置で参照する処理があるため、並びを変えないこと。
     doc_chunk_no はファイル内の 1始まりの通番（統制語彙変換後の値など文書外のものは 0）。
     """
 
@@ -223,6 +226,9 @@ class EvidenceBuilder:
                 "source": rec.get("source", ""),
                 "record_id": rec.get("record_id", ""),
                 "title": rec.get("title", "") or rec.get("label", ""),
+                # 参照した外部データの URL（OAI-PMH の GetRecord）と、レコードの URI（DOI など。あれば）
+                "url": rec.get("url") or "",
+                "uri": rec.get("uri") or "",
                 "value": value,
             })
         return entries
@@ -345,14 +351,22 @@ class EvidenceBuilder:
     @staticmethod
     def build_run_info(
         *,
+        run_id: str,
         model: dict,
         pdf_bytes: dict[str, bytes],
         page_counts: dict[str, int] | None = None,
         external_search: dict | None = None,
         settings: dict | None = None,
         generated_at: str | None = None,
+        template_files: list[dict] | None = None,
+        user_id: str | None = None,
     ) -> dict:
-        """実行情報（生成日時・モデル・入力ファイル・外部検索設定など）を返す。"""
+        """実行情報（実行 ID・生成日時・生成した利用者・モデル・入力ファイル・外部検索設定など）を返す。
+
+        generated_at を省略した場合は、現在時刻を日本時間の ISO 8601 形式（+09:00）で記録する。
+        user_id は生成した利用者の Cognito のユーザー ID（user_identity.resolve_user_id）。分からない場合は None を記録する。
+        template_files（describe_template_files の戻り値）を渡した場合は、入力ファイルの後に記録する。
+        """
         page_counts = page_counts or {}
         files = [
             {
@@ -363,13 +377,18 @@ class EvidenceBuilder:
             }
             for name, data in pdf_bytes.items()
         ]
-        return {
-            "generated_at": generated_at or datetime.now(timezone.utc).astimezone().isoformat(),
+        info = {
+            "run_id": run_id,
+            "generated_at": generated_at or datetime.now(JST).isoformat(),
+            "user_id": user_id,
             "model": model,
             "input_files": files,
-            "external_search": external_search or {"enabled": False},
-            "settings": settings or {},
         }
+        if template_files is not None:
+            info["template_files"] = template_files
+        info["external_search"] = external_search or {"enabled": False}
+        info["settings"] = settings or {}
+        return info
 
     @staticmethod
     def for_display(evidence: dict) -> dict:
@@ -378,33 +397,29 @@ class EvidenceBuilder:
         return {**{k: v for k, v in evidence.items() if k != "fields"}, "fields": fields}
 
 
-# ══════════════════════════════════════════════
-# 保存先
-# ══════════════════════════════════════════════
-class EvidenceStore(ABC):
-    """根拠情報 JSON の保存先インターフェース（S3 等の実装に差し替え可能）。"""
+def describe_template_files(root, entries) -> list[dict]:
+    """生成に使ったテンプレートファイル（項目定義・プロンプト・変換用テンプレート）の一覧を返す。
 
-    @abstractmethod
-    def save(self, evidence: dict, run_id: str) -> str:
-        """根拠情報を保存し、保存先（パスや URI）を返す。"""
-
-
-class LocalEvidenceStore(EvidenceStore):
-    """ローカルファイルシステムに `{base_dir}/{run_id}/evidence.json` として保存する。"""
-
-    FILENAME = "evidence.json"
-
-    def __init__(self, base_dir: str):
-        self.base_dir = base_dir
-
-    def save(self, evidence: dict, run_id: str) -> str:
-        out_dir = os.path.join(self.base_dir, run_id)
-        os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, self.FILENAME)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(_to_jsonable(evidence), f, ensure_ascii=False, indent=2)
-        logger.info("EVIDENCE_SAVED | path=%s | fields=%d", path, len(evidence.get("fields", [])))
-        return path
+    entries は (区分, root からの相対パス) の並び（config.TEMPLATE_FILES）。各ファイルのパス・サイズ・SHA-256 を
+    記録し、どの版のファイルで生成したかを特定できるようにする。ファイルを読めない場合は、size と sha256 を
+    None にして記録し、実行ログに TEMPLATE_FILE_MISSING を残す（生成記録の作成は止めない）。
+    """
+    described = []
+    for category, rel_path in entries:
+        try:
+            with open(os.path.join(root, rel_path), "rb") as f:
+                data = f.read()
+        except OSError as e:
+            logger.warning("TEMPLATE_FILE_MISSING | path=%s | error=%s", rel_path, e)
+            described.append({"category": category, "path": rel_path, "size": None, "sha256": None})
+            continue
+        described.append({
+            "category": category,
+            "path": rel_path,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    return described
 
 
 # ══════════════════════════════════════════════
@@ -509,7 +524,9 @@ def evidence_to_html(record: dict) -> str:
     if external:
         parts.append(f'<div style="{_STYLE_HEAD}">参照した外部リポジトリのレコード（{len(external)}件）</div>')
         for e in external:
-            loc = " / ".join(x for x in [e.get("source"), e.get("record_id"), e.get("title")] if x)
+            # 連携先は画面用の名前で表示する（CSRDA → SSJDA。生成記録の JSON は内部の名前のまま）
+            source = repository_display_name(e["source"]) if e.get("source") else ""
+            loc = " / ".join(x for x in [source, e.get("record_id"), e.get("title")] if x)
             parts.append(
                 f'<div style="{_STYLE_LOC}">{_E(loc)}</div>'
                 f'<div style="{_STYLE_TEXT}">{_E(e.get("value") or "")}</div>'

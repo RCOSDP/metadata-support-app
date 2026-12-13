@@ -1,41 +1,20 @@
 """
-CurateGPT: A framework semi-assisted curation of knowledge bases.
+社会科学分野のメタデータ生成支援アプリ（調査報告書の PDF から、DDI-Codebook に基づくメタデータを生成する）。
 
-Architecture
-============
+CurateGPT（monarch-initiative/curategpt）をもとにしている。
 
-* :mod:`.store`: json object stores that allow for embedding based search
-* :mod:`.wrappers`: wraps external APIs and data sources for ingest
-* :mod:`.extract`: extraction of json objects from LLMs
-* :mod:`.agents`: agents that chain together search and generate components
-* :mod:`.formatters`: formats data objects for presentation to humans and machine agents
-* :mod:`.app`: streamlit application
-
-
+* :mod:`.app`: Streamlit のアプリと、生成の各処理
+* :mod:`.ddi_schema`: メタデータ項目の定義
+* :mod:`.extract`: LLM による項目の抽出
+* :mod:`.exporters`: ダウンロード用ファイルの作成
+* :mod:`.wrappers`: 外部リポジトリの検索・取得
+* :mod:`.formatters`・:mod:`.store`・:mod:`.utils`: CurateGPT から引き継いだ部品
 """
 
-import importlib
 import importlib_metadata
 
 try:
     __version__ = importlib_metadata.version(__name__)
 except importlib_metadata.PackageNotFoundError:
     # package is not installed
-    __version__ = "0.0.0"  # pragma: no cover
-
-__all__ = ["Extractor", "BasicExtractor"]
-
-_LAZY_IMPORTS = {
-    "BasicExtractor": ("metadata_support.extract", "BasicExtractor"),
-    "Extractor": ("metadata_support.extract", "Extractor"),
-}
-
-
-def __getattr__(name):
-    target = _LAZY_IMPORTS.get(name)
-    if target is None:
-        raise AttributeError(f"module 'metadata_support' has no attribute {name!r}")
-    module = importlib.import_module(target[0])
-    value = getattr(module, target[1])
-    globals()[name] = value
-    return value
+    __version__ = "0.0.0"

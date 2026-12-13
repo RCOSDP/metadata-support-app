@@ -1,10 +1,29 @@
 import csv
 import io
-import logging
+import re
+from typing import NamedTuple
 
 from metadata_support.exporters import build_cdif_json_text, build_weko_tsv
 
-logger = logging.getLogger(__name__)
+
+class OutputFile(NamedTuple):
+    """ダウンロード用のファイル 1 つ（画面のダウンロードと、S3 への保存で同じ内容を使う）。"""
+
+    name: str           # ファイル名（例: metadata_report.csv）
+    data: bytes         # ファイルの内容
+    mime: str           # ダウンロードボタンに渡す MIME タイプ
+    content_type: str   # S3 に保存するときの Content-Type
+
+
+def output_base_name(filenames: list[str]) -> str:
+    """ダウンロード用のファイル名の共通部分を返す。
+
+    「metadata_」に、入力ファイル名から拡張子 .pdf（大文字・小文字を区別しない）を除いたものを続ける。
+    複数のファイルを入力した場合は、それぞれを「_」でつなぐ（例: a.pdf, b.PDF → metadata_a_b）。
+    ファイル名に含まれるパスの区切り文字（/ と \\）は「_」に置き換える。
+    """
+    stems = [re.sub(r"\.pdf$", "", name, flags=re.IGNORECASE) for name in filenames]
+    return "metadata_" + re.sub(r"[\\/]", "_", "_".join(stems))
 
 
 class OutputWriter:
@@ -28,3 +47,26 @@ class OutputWriter:
     def create_json(results: list) -> str:
         """CDIF Core 1.1 準拠の JSON-LD を作成する。"""
         return build_cdif_json_text(results)
+
+    @classmethod
+    def build_output_files(cls, results: list, base_name: str) -> list[OutputFile]:
+        """ダウンロード用の 3 つのファイル（CSV・TSV・JSON）を作る。
+
+        - CSV：Excel で文字化けしないよう BOM 付きの UTF-8
+        - TSV：JAIRO Cloud（WEKO3）の一括登録用。サンプルに合わせて BOM なしの UTF-8
+        - JSON：CDIF Core 1.1 準拠の JSON-LD
+        """
+        return [
+            OutputFile(
+                f"{base_name}.csv", cls.create_csv(results).encode("utf-8-sig"),
+                "text/csv", "text/csv; charset=utf-8",
+            ),
+            OutputFile(
+                f"{base_name}_jdcat22.tsv", cls.create_tsv(results).encode("utf-8"),
+                "text/tab-separated-values", "text/tab-separated-values; charset=utf-8",
+            ),
+            OutputFile(
+                f"{base_name}_cdif.jsonld", cls.create_json(results).encode("utf-8"),
+                "application/ld+json", "application/ld+json; charset=utf-8",
+            ),
+        ]

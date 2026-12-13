@@ -11,3 +11,6 @@ dist/
 .ipynb_checkpoints/
 
 sample/*
+# アプリの出力（生成記録・処理ログ・外部リポジトリのレコード）
+output/
+oai_repo_db/

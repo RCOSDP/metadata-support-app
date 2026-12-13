@@ -7,6 +7,7 @@ from metadata_support.extract.bedrock_extractor import (
     get_last_call_usage,
     purpose_scope,
 )
+from metadata_support.wrappers.literature import oai_pmh_wrapper
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +17,8 @@ def _empty_usage(purpose: str = "unknown") -> dict:
     return {
         "input_tokens": 0,
         "output_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
         "input_cost_usd": 0.0,
         "output_cost_usd": 0.0,
         "total_cost_usd": 0.0,
@@ -24,10 +27,30 @@ def _empty_usage(purpose: str = "unknown") -> dict:
     }
 
 
-class LLMProcessor:
-    """チャンク分割・項目付与・統制語彙変換・項目抽出を担うLLM処理。
+# 調査名の区切りとして認める開き括弧に対応する閉じ括弧
+_CLOSING_TO_OPENING = {"）": "（", "】": "【", ")": "(", "》": "《", "〉": "〈"}
 
-    実行時に値が決まる要素（extractor, num_splits, start_time, oai_background_text）は
+
+def _strip_unmatched_closing_bracket(name: str) -> str:
+    """末尾の閉じ括弧のうち、名前の中に対応する開き括弧がないものを除く。
+
+    「調査名（地域比較調査）」の開き括弧は区切りとして読み飛ばすため、名前の末尾に閉じ括弧だけが残る。
+    「地域調査（第2回）」のように名前の中で対になっている括弧は残す。
+    """
+    while (
+        name
+        and name[-1] in _CLOSING_TO_OPENING
+        and name.count(name[-1]) > name.count(_CLOSING_TO_OPENING[name[-1]])
+    ):
+        name = name[:-1].rstrip()
+    return name
+
+
+class LLMProcessor:
+    """チャンク分割（句点で区切る。句点がない場合は改行。LLM は使わない）・項目付与・統制語彙変換・項目抽出・
+    調査名の抽出・外部レコードの再ランキングを担う処理。
+
+    実行時に値が決まる要素（extractor, num_splits, start_time, external_records, current_survey_name）は
     呼び出し前にインスタンス属性として設定する。
     """
 
@@ -39,7 +62,6 @@ class LLMProcessor:
         self.extractor = None
         self.num_splits = 0
         self.start_time = 0.0
-        self.oai_background_text = None
         # 外部リポジトリから取得したレコード一覧（項目別にフィルタして参考例として使用）
         # 各要素: {"source": "JDCAT"|..., "label": "任意の補足", "fields": {"項目名": "値", ...}}
         self.external_records = []
@@ -47,7 +69,7 @@ class LLMProcessor:
         # 参考例との照合ガイドとしてプロンプトに含める。
         self.current_survey_name = ""
 
-    # 1チャンク目から調査名を抽出（複数候補に対応、戻り値の "names" は list[str]）
+    # 各ファイルの先頭のテキストから調査名を抽出（複数候補に対応、戻り値の "names" は list[str]）
     def extract_survey_name(self, chunk_text, fname=""):
         # 機械的抽出: テキスト中の「調査名: ...」表現を全件取得し、重複除去で順序保持
         mech_matches = re.findall(
@@ -56,7 +78,7 @@ class LLMProcessor:
         )
         mech_names = []
         for raw in mech_matches:
-            n = raw.strip().rstrip("　 、。,，").strip("「」『』\"' 　")
+            n = _strip_unmatched_closing_bracket(raw.strip().rstrip("　 、。,，")).strip("「」『』\"' 　")
             if n and n not in mech_names:
                 mech_names.append(n)
         if mech_names:
@@ -87,6 +109,7 @@ class LLMProcessor:
         max_retries = 3
         last_resp_text = ""
         last_usage = _empty_usage("survey_name")
+        # 3 回とも失敗した場合は、ループの後ろで既定の結果を返す
         for attempt in range(max_retries):
             try:
                 resp = self.chunk_model.prompt(prompt, purpose="survey_name")
@@ -95,6 +118,7 @@ class LLMProcessor:
                 last_usage = resp.usage
                 # マークダウン見出し・空行・前置きラベルをスキップして調査名行を抽出
                 names: list[str] = []
+                answered_none = False  # 指示どおり「該当なし」と答えたか
                 for line in resp_text.splitlines():
                     s = line.strip()
                     if not s or s.startswith("#"):
@@ -102,10 +126,24 @@ class LLMProcessor:
                     if s.startswith("-") or s.startswith("*"):
                         s = s.lstrip("-* 　").strip()
                     s = s.strip("「」『』\"' 　")
-                    if not s or s == "該当なし":
+                    if s == "該当なし":
+                        answered_none = True
+                        continue
+                    if not s:
                         continue
                     if s not in names:
                         names.append(s)
+                if not names and answered_none:
+                    # 調査名がないという正常な回答。再試行せず、調査名なしとして返す（外部データはタイトルなどで検索する）
+                    logger.info("SURVEY_NAME_NOT_FOUND | file=%s", fname)
+                    return {
+                        "names": [],
+                        "method": "not_found",
+                        "input": chunk_text,
+                        "prompt": prompt,
+                        "response": resp_text,
+                        "usage": last_usage,
+                    }
                 if not names:
                     raise ValueError("empty survey name")
                 logger.info("SURVEY_NAME_EXTRACT_DONE | file=%s | count=%d | names=%s",
@@ -126,14 +164,14 @@ class LLMProcessor:
                     time.sleep(delay)
                 else:
                     logger.error("SURVEY_NAME_EXTRACT_ERROR | file=%s | error=%s", fname, e)
-                    return {
-                        "names": [chunk_text.strip()[:200]],
-                        "method": "fallback",
-                        "input": chunk_text,
-                        "prompt": prompt,
-                        "response": last_resp_text,
-                        "usage": last_usage,
-                    }
+        return {
+            "names": [chunk_text.strip()[:200]],
+            "method": "fallback",
+            "input": chunk_text,
+            "prompt": prompt,
+            "response": last_resp_text,
+            "usage": last_usage,
+        }
 
     # JDCAT + JGSSDDS/RUDA/CSRDA の候補を統合してLLMで再ランキング
     def rerank_external_records(self, survey_names, candidates, top_n=5):
@@ -141,7 +179,7 @@ class LLMProcessor:
         調査名に最も対応するものを上位N件選出する。
 
         candidates: list[dict] - {"source", "id", "title", ...} のリスト
-        戻り値: {"selections": [{"idx": int, "reason": str}], "prompt", "response"}
+        戻り値: {"selections": [{"idx": int, "reason": str}], "prompt", "response", "usage"}
         """
         if not candidates:
             return {"selections": [], "prompt": "", "response": "", "usage": _empty_usage("rerank_external")}
@@ -150,9 +188,11 @@ class LLMProcessor:
             f"[{i}] (source={c.get('source','?')}) {c.get('title', '')}"
             for i, c in enumerate(candidates)
         )
+        # 設定ファイルで有効な外部リポジトリの名前（初期の設定では「JDCAT / JGSSDDS / RUDA / CSRDA」）
+        repositories_text = " / ".join(oai_pmh_wrapper.OAI_REPOSITORIES)
         prompt = f"""あなたは社会科学分野の調査データカタログを扱う専門家です。
 以下の「調査名候補」で示された調査に、最も対応する可能性が高い候補レコードを選出してください。
-候補は複数の外部リポジトリ（JDCAT / JGSSDDS / RUDA / CSRDA）から取得されています。
+候補は複数の外部リポジトリ（{repositories_text}）から取得されています。
 
 ## 調査名候補
 {names_text}
@@ -210,86 +250,6 @@ class LLMProcessor:
         logger.info("RERANK_EXTERNAL_DONE | selected=%d", len(selections))
         return {"selections": selections, "prompt": prompt, "response": resp_text, "usage": usage}
 
-    # JDCATキーワード検索結果をLLMで再ランキング（Top-N選出）
-    def rerank_jdcat_records(self, survey_names, candidates, top_n=5):
-        """JDCAT候補レコードから、調査名に最も対応するものを上位N件選出する。
-
-        survey_names: list[str] - 調査の名称候補（タイトル・その他のタイトル・調査名など）
-        candidates: list[dict] - {"id", "title", ...} のリスト
-        top_n: int - 選出する件数
-
-        戻り値: list[dict] = [{"idx": int, "id": str, "title": str, "reason": str|None}]
-        （LLMが選択した順）
-        """
-        if not candidates:
-            return {"selections": [], "prompt": "", "response": "", "usage": _empty_usage("rerank_external")}
-        names_text = "\n".join(f"- {n}" for n in survey_names if n)
-        candidates_text = "\n".join(
-            f"[{i}] {c.get('title', '')}" for i, c in enumerate(candidates)
-        )
-        prompt = f"""あなたは社会科学分野の調査データカタログを扱う専門家です。
-以下の「調査名候補」で示された調査に、最も対応する可能性が高い JDCAT レコードを選出してください。
-
-## 調査名候補
-{names_text}
-
-## JDCAT 候補レコード一覧
-{candidates_text}
-
-## 指示
-- 「調査名候補」が指す調査と、最も対応する可能性が高いレコードを {top_n} 件まで選んでください。
-- 同じシリーズ・同じプロジェクトのレコードも候補に含めてよいですが、全く関係ない調査は含めないでください。
-- 該当レコードが無い場合は空の配列を返してください。
-- 候補が {top_n} 件未満なら、該当するもののみ返してください（無理に {top_n} 件にする必要はありません）。
-- 対応度が高い順にソートしてください。
-
-## 出力形式（JSONのみ。前置き・説明文は不要）
-{{"selections": [{{"idx": 候補番号, "reason": "選んだ理由の短い説明"}}, ...]}}
-"""
-        logger.info("RERANK_START | candidates=%d | top_n=%d", len(candidates), top_n)
-        try:
-            resp = self.chunk_model.prompt(prompt, purpose="rerank_external")
-            resp_text = resp.text().strip()
-            usage = resp.usage
-        except Exception as e:
-            logger.error("RERANK_ERROR | error=%s", e)
-            return {"selections": [], "prompt": prompt, "response": "", "usage": _empty_usage("rerank_external")}
-
-        # JSONパース（JsonUtils経由で修復も試みる）
-        try:
-            data, _ = JsonUtils.repair_and_parse(resp_text, "rerank_jdcat")
-        except Exception as e:
-            logger.error("RERANK_PARSE_ERROR | error=%s | resp=%s", e, resp_text[:200])
-            return {"selections": [], "prompt": prompt, "response": resp_text, "usage": usage}
-
-        # 期待構造: {"selections": [{"idx": N, "reason": "..."}]}
-        raw_sels = data.get("selections") if isinstance(data, dict) else data
-        if not isinstance(raw_sels, list):
-            return {"selections": [], "prompt": prompt, "response": resp_text, "usage": usage}
-
-        selections = []
-        seen_idx = set()
-        for item in raw_sels:
-            if not isinstance(item, dict):
-                continue
-            try:
-                idx = int(item.get("idx"))
-            except (TypeError, ValueError):
-                continue
-            if idx < 0 or idx >= len(candidates) or idx in seen_idx:
-                continue
-            seen_idx.add(idx)
-            selections.append({
-                "idx": idx,
-                "id": candidates[idx].get("id", ""),
-                "title": candidates[idx].get("title", ""),
-                "reason": str(item.get("reason", "")).strip(),
-            })
-            if len(selections) >= top_n:
-                break
-        logger.info("RERANK_DONE | selected=%d", len(selections))
-        return {"selections": selections, "prompt": prompt, "response": resp_text, "usage": usage}
-
     # テキストをチャンク分割
     def split_text(self, fname, ftext):
         """ファイルテキストを句点（。）で機械的にチャンク分割する。
@@ -309,9 +269,9 @@ class LLMProcessor:
     def annotate_chunks(self, split_idx, chunks, group_name, group_fields_str, position_info="",
                         prev_split_chunks=None, next_split_chunks=None):
         logger.info("ANNOTATE_START | split=%d | group=%s | chunks=%d", split_idx, group_name, len(chunks))
-        # 前splitの末尾チャンク + 現split + 次splitの先頭チャンクを連結した文脈リストを構築
-        prev_ctx_chunks = (prev_split_chunks or [])[-2:]  # 前splitの末尾2チャンク
-        next_ctx_chunks = (next_split_chunks or [])[:2]    # 次splitの先頭2チャンク
+        # 同じファイルの前のバッチの末尾チャンク + このバッチ + 次のバッチの先頭チャンクを連結した文脈リストを構築
+        prev_ctx_chunks = (prev_split_chunks or [])[-2:]  # 前のバッチの末尾2チャンク
+        next_ctx_chunks = (next_split_chunks or [])[:2]    # 次のバッチの先頭2チャンク
         # 全文脈チャンク: prev_ctx + chunks + next_ctx
         full_chunks = prev_ctx_chunks + list(chunks) + next_ctx_chunks
         offset = len(prev_ctx_chunks)  # chunksの先頭が full_chunks 内で何番目か
@@ -337,14 +297,17 @@ class LLMProcessor:
                     part += "\n" + "\n".join(next_ctx)
             chunks_text_parts.append(part)
         chunks_text = "\n\n".join(chunks_text_parts)
-        prompt_text = f"""あなたは社会科学分野の論文や調査票を分析する専門家です。
+        # プロンプトは、項目のグループによらない前半（指示・ルール・位置情報・出力形式・チャンク一覧）と、
+        # グループごとに変わる後半（メタデータ項目一覧）に分ける。同じバッチのチャンクはグループの数だけ
+        # 送るため、前半をプロンプトキャッシュに載せ、2 つ目以降のグループではキャッシュから読み込ませる
+        # （トークンの消費を抑える。FieldAnnotator が 1 つ目のグループを先に送る）。
+        # キャッシュは先頭からの一致で効くため、グループごとに変わる内容を前半に入れないこと。
+        cache_prefix = f"""あなたは社会科学分野の論文や調査票を分析する専門家です。
 以下のチャンクは、論文または調査報告書をセマンティックに分割したテキストです。
 各チャンクに対して、該当するメタデータ項目名と確信度を付与してください。
+該当項目は、最後に示す「メタデータ項目一覧」の中から選んでください。
 各チャンクには前後の文脈（同一ドキュメント内の前後最大2チャンクの全文）が付与されています。
 判定対象チャンクの内容に加え、前後の文脈も考慮して該当項目を判定してください。
-
-## メタデータ項目一覧
-{group_fields_str}
 
 ## ルール
 1. 1つのチャンクが複数の項目に該当する場合は、該当する項目の数だけエントリを作成してください。
@@ -368,10 +331,17 @@ class LLMProcessor:
 
 ## チャンク一覧
 {chunks_text}"""
+        group_part = f"""
+
+## メタデータ項目一覧
+{group_fields_str}"""
+        # ログ（log5）には、実際に送った全文を残す
+        prompt_text = cache_prefix + group_part
         max_retries = 3
+        # 3 回とも失敗した場合は、ループの後ろで既定の結果を返す
         for attempt in range(max_retries):
             try:
-                resp = self.chunk_model.prompt(prompt_text, purpose="annotate")
+                resp = self.chunk_model.prompt(group_part, purpose="annotate", cache_prefix=cache_prefix)
                 resp_text = resp.text().strip()
                 usage = resp.usage
                 chunks_data, resp_text = JsonUtils.repair_and_parse(
@@ -396,9 +366,6 @@ class LLMProcessor:
                     if not text:
                         continue
                     results.append({
-                        "id": f"split{split_idx}_{group_name}_{len(results)}",
-                        "name": f"split{split_idx}_{group_name}_chunk{len(results)}",
-                        "text": f"該当項目: {field}\n\n{text}",
                         "field": field,
                         "chunk_text": text,
                         "confidence": confidence,
@@ -417,7 +384,7 @@ class LLMProcessor:
                     time.sleep(delay)
                 else:
                     logger.error("ANNOTATE_ERROR | split=%d | group=%s | error=%s", split_idx, group_name, e)
-                    return {"results": [], "prompt": prompt_text, "response": "", "usage": _empty_usage("annotate")}
+        return {"results": [], "prompt": prompt_text, "response": "", "usage": _empty_usage("annotate")}
 
     # チャンクテキストを統制語彙に変換
     def convert_to_vocab(self, field_name, text, vocab_list):
@@ -445,6 +412,7 @@ class LLMProcessor:
 ## テキスト
 {text}"""
         max_retries = 3
+        # 3 回とも失敗した場合は、ループの後ろで既定の結果を返す
         for attempt in range(max_retries):
             try:
                 resp = self.vocab_model.prompt(prompt, purpose="vocab_convert")
@@ -461,7 +429,7 @@ class LLMProcessor:
                     time.sleep(delay)
                 else:
                     logger.error("VOCAB_CONVERT_ERROR | field=%s | error=%s", field_name, e)
-                    return {"converted": None, "prompt": prompt, "response": "", "usage": _empty_usage("vocab_convert")}
+        return {"converted": None, "prompt": prompt, "response": "", "usage": _empty_usage("vocab_convert")}
 
     # チャンクテキストから特定のメタデータ項目を抽出
     def extract_field(self, field_name, field_desc, chunk_texts):
@@ -521,6 +489,7 @@ class LLMProcessor:
                 field_background = "\n\n---\n\n".join(parts)
         rules = rules or None
         max_retries = 3
+        # 3 回とも失敗した場合は、ループの後ろで既定の結果を返す
         for attempt in range(max_retries):
             try:
                 with purpose_scope("field_extract"):
@@ -550,4 +519,4 @@ class LLMProcessor:
                     time.sleep(delay)
                 else:
                     logger.error("FIELD_EXTRACT_ERROR | field=%s | error=%s", field_name, e)
-                    return field_name, "", "", "", _empty_usage("field_extract")
+        return field_name, "", "", "", _empty_usage("field_extract")
