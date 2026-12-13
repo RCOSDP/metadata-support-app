@@ -10,7 +10,14 @@ dist/
 .pytest_cache/
 .ipynb_checkpoints/
 
+# 単体テストの網羅率の計測結果（`uv run pytest --cov`）
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
 sample/*
-# アプリの出力（生成記録・処理ログ・外部リポジトリのレコード）
-output/
-oai_repo_db/
+
+# 実行時に作られるフォルダ（生成記録・処理ログ〈文書の本文を含む〉と、外部リポジトリの事前取得の保存先）
+/output/
+/oai_repo_db/
