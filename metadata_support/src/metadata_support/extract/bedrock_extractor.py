@@ -19,9 +19,10 @@ from metadata_support.extract.basic_extractor import BasicExtractor
 
 logger = logging.getLogger(__name__)
 
-# AWS Bedrock 1Mトークンあたりの料金 (USD)。AWS Price List API で確認した値（2026-12-02）
-# - Haiku 5.5（jp.）: 東京リージョンの国内推論（Standard）の単価
-# - Sonnet 5.5（global.）: global 推論（Standard, Global）の単価
+# AWS Bedrock 1Mトークンあたりの料金 (USD)。AWS Price List API で確認した値
+# - Haiku 5.5（jp.）: 東京リージョンの国内推論（Standard）の単価（2026-12-02 に確認）
+# - Sonnet 5.5（jp.）: 国内推論（Standard）の単価。東京リージョンの単価は Price List API に未掲載のため、
+#   ほかの商用リージョンで共通の国内推論の単価（global 推論の 1.1 倍）を使う（2026-12-14 に確認）
 # - cache_write / cache_read: プロンプトキャッシュの書き込み（有効期限 5 分）・読み込みの単価
 # Haiku 5.5 は、プロンプトが長い呼び出し（Long Context）では単価が 5 倍になる（jp. で入力 $0.55 / 出力 $2.75）。
 # このアプリのプロンプトは通常その長さに達しないため、通常の単価だけを使う。
@@ -29,8 +30,8 @@ MODEL_PRICING = {
     "bedrock/jp.anthropic.claude-haiku-5-5": {
         "input": 0.11, "output": 0.55, "cache_write": 0.1375, "cache_read": 0.011,
     },
-    "bedrock/global.anthropic.claude-sonnet-5-5": {
-        "input": 2.00, "output": 10.00, "cache_write": 2.50, "cache_read": 0.10,
+    "bedrock/jp.anthropic.claude-sonnet-5-5": {
+        "input": 2.20, "output": 11.00, "cache_write": 2.75, "cache_read": 0.11,
     },
 }
 
@@ -367,14 +368,14 @@ class BedrockExtractor(BasicExtractor):
 
     使い方（モデルの設定は app/custom/config.py の MODELS を参照）:
         extractor = BedrockExtractor(
-            model_name="bedrock/global.anthropic.claude-sonnet-5-5",
+            model_name="bedrock/jp.anthropic.claude-sonnet-5-5",
             aws_region="ap-northeast-1",
         )
     """
 
     model_config = ConfigDict(protected_namespaces=())
 
-    model_name: str = "bedrock/global.anthropic.claude-sonnet-5-5"
+    model_name: str = "bedrock/jp.anthropic.claude-sonnet-5-5"
     aws_region: str = "ap-northeast-1"
     # トークン数の記録先（生成ごとに作る。TokenUsageTracker を参照）
     tracker: TokenUsageTracker | None = None

@@ -22,6 +22,7 @@ dependencies = [
     "pillow>=11",
     "requests>=2.32",
     "cryptography>=44,<51",
+    "defusedxml>=0.7.1",
 ]
 
 [dependency-groups]

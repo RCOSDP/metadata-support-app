@@ -24,7 +24,7 @@ from metadata_support.extract.bedrock_extractor import (
 )
 
 HAIKU = "bedrock/jp.anthropic.claude-haiku-5-5"
-SONNET = "bedrock/global.anthropic.claude-sonnet-5-5"
+SONNET = "bedrock/jp.anthropic.claude-sonnet-5-5"
 UNKNOWN_MODEL = "bedrock/unknown-model"
 
 
@@ -147,6 +147,26 @@ def test_compute_cost_known_model():
 def test_compute_cost_unknown_model_is_zero():
     """料金表にないモデルの料金は 0 とすること。"""
     assert _compute_cost(UNKNOWN_MODEL, 1000, 1000, 1000, 1000) == (0.0, 0.0)
+
+
+def _configured_model_ids() -> set[str]:
+    from metadata_support.app.custom import config
+
+    return {m["model_id"] for m in config.MODELS.values()} | {
+        config.CHUNK_MODEL["model_id"], config.VOCAB_MODEL["model_id"],
+    }
+
+
+def test_pricing_covers_all_configured_models():
+    """画面で選べるモデルと固定のモデル（CHUNK_MODEL・VOCAB_MODEL）は、すべて料金表に単価があること。"""
+    model_ids = _configured_model_ids()
+    assert model_ids == {HAIKU, SONNET}
+    assert model_ids <= set(MODEL_PRICING)
+
+
+def test_configured_models_use_domestic_inference_profiles():
+    """設定したモデルは、すべて国内（jp.）の推論プロファイルを使うこと。"""
+    assert all(model_id.startswith("bedrock/jp.") for model_id in _configured_model_ids())
 
 
 # ── calculate_cost / calculate_cost_by_purpose ──
@@ -461,7 +481,7 @@ def test_bedrock_extractor_model_is_created_once():
 
 
 def test_bedrock_extractor_defaults():
-    """既定のモデルは Sonnet 5.5（global.）、リージョンは ap-northeast-1 であること。"""
+    """既定のモデルは Sonnet 5.5（jp.）、リージョンは ap-northeast-1 であること。"""
     ex = BedrockExtractor()
     assert ex.model.model_id == SONNET
     assert ex.model._aws_region == "ap-northeast-1"

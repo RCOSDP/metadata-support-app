@@ -15,15 +15,27 @@ class OutputFile(NamedTuple):
     content_type: str   # S3 に保存するときの Content-Type
 
 
+# ファイル名の共通部分の上限（UTF-8 のバイト数）。ファイル名の上限（Linux では 255 バイト）から、
+# 共通部分の後ろに付ける最も長い部分（"_jdcat22.tsv"・"_cdif.jsonld" の 12 バイト）を引いた長さ
+OUTPUT_BASE_NAME_MAX_BYTES = 255 - len("_cdif.jsonld")
+
+
 def output_base_name(filenames: list[str]) -> str:
     """ダウンロード用のファイル名の共通部分を返す。
 
     「metadata_」に、入力ファイル名から拡張子 .pdf（大文字・小文字を区別しない）を除いたものを続ける。
     複数のファイルを入力した場合は、それぞれを「_」でつなぐ（例: a.pdf, b.PDF → metadata_a_b）。
-    ファイル名に含まれるパスの区切り文字（/ と \\）は「_」に置き換える。
+    ファイル名に含まれるパスの区切り文字（/ と \\）は「_」に置き換え、制御文字は除く。
+    UTF-8 で OUTPUT_BASE_NAME_MAX_BYTES バイトを超える場合は、文字の途中で切らないようにその長さまでに切り、
+    末尾に残った「_」と空白を除く。
     """
     stems = [re.sub(r"\.pdf$", "", name, flags=re.IGNORECASE) for name in filenames]
-    return "metadata_" + re.sub(r"[\\/]", "_", "_".join(stems))
+    name = "metadata_" + re.sub(r"[\\/]", "_", "_".join(stems))
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
+    encoded = name.encode("utf-8")
+    if len(encoded) <= OUTPUT_BASE_NAME_MAX_BYTES:
+        return name
+    return encoded[:OUTPUT_BASE_NAME_MAX_BYTES].decode("utf-8", errors="ignore").rstrip("_ 　")
 
 
 class OutputWriter:

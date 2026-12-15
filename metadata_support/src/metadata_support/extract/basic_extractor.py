@@ -177,7 +177,9 @@ class BasicExtractor(Extractor):
             if self.raise_error_if_unparsable:
                 raise e
             else:
-                logger.warning(f"Could not parse {text}")
+                # 応答には本文から抜き出した値が含まれるため、WARNING には文字数だけを出す
+                logger.warning("RESPONSE_PARSE_ERROR | format=json | chars=%d", len(text))
+                logger.debug("RESPONSE_PARSE_ERROR_TEXT | %s", text)
                 return AnnotatedObject(object={})
 
     def deserialize_yaml(self, text: str, multiple=False) -> AnnotatedObject:
@@ -189,7 +191,11 @@ class BasicExtractor(Extractor):
             else:
                 obj = yaml.safe_load(text)
         except Exception as e:
-            logger.warning(f"Could not parse {text} due to {e}")
+            # YAML のエラーの説明には応答の一部が含まれるため、WARNING には文字数とエラーの種類だけを出す
+            logger.warning(
+                "RESPONSE_PARSE_ERROR | format=yaml | chars=%d | error=%s", len(text), type(e).__name__,
+            )
+            logger.debug("RESPONSE_PARSE_ERROR_TEXT | error=%s | %s", e, text)
             return AnnotatedObject(object={})
         # 解析結果が文字列だけの場合の判定は try の外で行う（中で送出すると、直後の except で捕まえてしまう）
         if isinstance(obj, str):

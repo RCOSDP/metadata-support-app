@@ -302,6 +302,31 @@ def test_vocabulary_conversion_selects_chunks_per_field(app_harness):
     assert log6.count("【変換 ") == 3
 
 
+def test_document_text_is_not_written_to_info_logs(app_harness, monkeypatch, caplog):
+    """PDF の本文（チャンク、統制語彙変換の元の文）は INFO 以上のログに出さず、表の形と文字数だけを出すこと。
+    チャンクの表は DEBUG のログに出すこと。"""
+    llm = app_harness.llm
+    llm.ANNOTATE_RULES = llm.ANNOTATE_RULES + [("全国の成人", "トピック", 3)]
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    app_logger = logging.getLogger("metadata_support")
+    previous_level = app_logger.level
+    caplog.set_level(logging.DEBUG)
+    try:
+        app_harness.generate()
+    finally:
+        app_logger.setLevel(previous_level)
+
+    assert_completed(app_harness)
+    body = "この調査は全国の成人の生活意識を把握することを目的とする"
+    info_or_above = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert [m for m in info_or_above if body in m] == []
+    assert len(messages(caplog, "CHUNKS_DF | shape=(")) == 1
+    vocab = messages(caplog, "VOCAB_CONVERT | field=トピック | original_chars=")
+    assert len(vocab) == 1 and body not in vocab[0]
+    rows = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG and r.getMessage().startswith("CHUNKS_DF_ROWS |")]
+    assert len(rows) == 1 and "全国の成人" in rows[0]
+
+
 def test_title_chunk_is_shared_with_other_title_without_duplication(app_harness):
     """「その他のタイトル」の参照チャンクには「タイトル」のチャンクも加え、同じチャンクは 1 回だけ使うこと。"""
     llm = app_harness.llm

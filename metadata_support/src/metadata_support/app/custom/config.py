@@ -50,10 +50,8 @@ def build_run_log_store() -> RunLogStore | None:
 # Models
 # 各モデルの設定
 # - model_id: litellm に渡すモデル ID（Bedrock の推論プロファイル）
-#   - Haiku 5.5 は国内（jp.）で処理する推論プロファイルを使う
-#   - Sonnet 5.5 は国内の推論プロファイルがなく、global.（処理するリージョンを AWS が選ぶ）だけで提供されている。
-#     入力は論文のため、処理するリージョンの国内外は問わない
-# - region: 呼び出し元のリージョン（global. の推論プロファイルも東京リージョンから呼ぶ）
+#   - Haiku 5.5・Sonnet 5.5 とも、国内（jp.。東京・大阪のどちらかで処理する）の推論プロファイルを使う
+# - region: 呼び出し元のリージョン（東京）
 # - params: litellm.completion に追加で渡す引数
 #   - Haiku 5.5 は思考（thinking）が既定で有効で、処理時間と出力トークンが約 2 倍になる。処理時間を抑えるため、
 #     無効にする
@@ -65,7 +63,7 @@ _HAIKU_5_5 = {
     "params": {"thinking": {"type": "disabled"}},
 }
 _SONNET_5_5 = {
-    "model_id": "bedrock/global.anthropic.claude-sonnet-5-5",
+    "model_id": "bedrock/jp.anthropic.claude-sonnet-5-5",
     "region": "ap-northeast-1",
     "params": {},
 }

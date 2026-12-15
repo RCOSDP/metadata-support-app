@@ -205,11 +205,14 @@ def test_deserialize_unparsable_returns_empty(text):
 
 
 def test_deserialize_unparsable_logs_warning(caplog):
-    """JSON として解析できない応答は、警告をログに残すこと。"""
+    """JSON として解析できない応答は、警告に文字数だけを残し（応答の文は出さない）、応答の文は DEBUG のログに出すこと。"""
     ex, _ = _extractor()
-    with caplog.at_level(logging.WARNING, logger="metadata_support.extract.basic_extractor"):
+    with caplog.at_level(logging.DEBUG, logger="metadata_support.extract.basic_extractor"):
         ex.deserialize("JSON ではない応答")
-    assert any("Could not parse" in r.getMessage() for r in caplog.records)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    debugs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert warnings == ["RESPONSE_PARSE_ERROR | format=json | chars=11"]
+    assert "RESPONSE_PARSE_ERROR_TEXT | JSON ではない応答" in debugs
 
 
 @pytest.mark.parametrize(
@@ -260,11 +263,17 @@ def test_deserialize_yaml_scalar_string_returns_empty():
 
 
 def test_deserialize_yaml_invalid_returns_empty_and_logs(caplog):
-    """YAML として解析できない場合は、空の辞書を返し、警告をログに残すこと。"""
+    """YAML として解析できない場合は、空の辞書を返し、警告に文字数とエラーの種類だけを残す（応答の文は出さない）こと。
+    応答の文とエラーの説明は DEBUG のログに出すこと。"""
     ex, _ = _extractor()
-    with caplog.at_level(logging.WARNING, logger="metadata_support.extract.basic_extractor"):
+    with caplog.at_level(logging.DEBUG, logger="metadata_support.extract.basic_extractor"):
         assert ex.deserialize_yaml("a: [1, 2").object == {}
-    assert any(re.search(r"Could not parse .* due to", r.getMessage(), re.DOTALL) for r in caplog.records)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    debugs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(warnings) == 1
+    assert re.fullmatch(r"RESPONSE_PARSE_ERROR \| format=yaml \| chars=8 \| error=\w+Error", warnings[0])
+    assert "a: [1, 2" not in warnings[0]
+    assert any(m.startswith("RESPONSE_PARSE_ERROR_TEXT | error=") and m.endswith("| a: [1, 2") for m in debugs)
 
 
 def test_deserialize_yaml_scalar_string_raises_when_configured():

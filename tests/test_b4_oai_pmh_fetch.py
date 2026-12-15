@@ -159,6 +159,26 @@ def test_fetch_jpcoar_record_returns_none_on_invalid_xml(monkeypatch, caplog):
     assert any(m.startswith(f"Failed to parse jpcoar XML for {ident(1)}") for m in warnings_of(caplog))
 
 
+ENTITY_EXPANSION_XML = (
+    b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;">]>'
+    b'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><ListRecords>&b;</ListRecords></OAI-PMH>'
+)
+EXTERNAL_ENTITY_XML = (
+    b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/hostname">]>'
+    b'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><GetRecord>&x;</GetRecord></OAI-PMH>'
+)
+
+
+@pytest.mark.parametrize("content", [ENTITY_EXPANSION_XML, EXTERNAL_ENTITY_XML], ids=["entity_expansion", "external_entity"])
+def test_fetch_jpcoar_record_rejects_xml_with_entity_declarations(monkeypatch, caplog, content):
+    """実体の宣言（実体の展開・外部のファイルの参照）を含む XML は、XML として読めない場合と同じく警告を出して None を返すこと。"""
+    install_requests(monkeypatch, FakeResponse(content))
+
+    assert fetch_jpcoar_record(BASE_URL, ident(1)) is None
+    messages = [m for m in warnings_of(caplog) if m.startswith(f"Failed to parse jpcoar XML for {ident(1)}")]
+    assert len(messages) == 1 and "EntitiesForbidden" in messages[0]
+
+
 def test_fetch_jpcoar_record_returns_none_on_oai_error(monkeypatch, caplog):
     """OAI-PMH のエラーが返った場合は、エラーの内容とコードを警告に出して None を返すこと。"""
     install_requests(monkeypatch, oai_error("cannotDisseminateFormat", "形式に対応していない"))
@@ -330,6 +350,54 @@ def test_fetch_with_status_returns_partial_on_invalid_xml(monkeypatch, caplog):
     assert complete is False
     assert [r["id"] for r in records] == [ident(1)]
     assert any(m.startswith(f"Failed to parse OAI-PMH XML from {BASE_URL}") for m in warnings_of(caplog))
+
+
+@pytest.mark.parametrize("content", [ENTITY_EXPANSION_XML, EXTERNAL_ENTITY_XML], ids=["entity_expansion", "external_entity"])
+def test_fetch_with_status_rejects_xml_with_entity_declarations(monkeypatch, caplog, content):
+    """途中のページが実体の宣言を含む XML の場合は、XML として読めない場合と同じく警告を出し、
+    それまでの分と「全件は取得できていない」を返すこと。"""
+    install_requests(monkeypatch, list_records(dc_record(1), token="token-page2"), FakeResponse(content))
+
+    records, complete = fetch_oai_records_with_status(BASE_URL, max_records=None)
+
+    assert complete is False
+    assert [r["id"] for r in records] == [ident(1)]
+    messages = [m for m in warnings_of(caplog) if m.startswith(f"Failed to parse OAI-PMH XML from {BASE_URL}")]
+    assert len(messages) == 1 and "EntitiesForbidden" in messages[0]
+
+
+def test_fetch_with_status_stops_when_token_repeats(monkeypatch, caplog):
+    """取得済みの resumptionToken が再び返された場合は、その時点で止め、警告を出して、それまでの分と
+    「全件は取得できていない」を返すこと（同じページを取得し続けない）。"""
+    fake = install_requests(
+        monkeypatch,
+        list_records(dc_record(1), token="token-a"),
+        list_records(dc_record(2), token="token-b"),
+        list_records(dc_record(3), token=" token-a "),
+    )
+
+    records, complete = fetch_oai_records_with_status(BASE_URL, max_records=None)
+
+    assert complete is False
+    assert [r["id"] for r in records] == [ident(1), ident(2), ident(3)]
+    assert len(fake.calls) == 3
+    assert warnings_of(caplog) == [f"OAI_RESUMPTION_TOKEN_REPEATED | url={BASE_URL} | records=3"]
+
+
+def test_fetch_with_status_stops_when_same_token_is_returned_twice_in_a_row(monkeypatch, caplog):
+    """直前と同じ resumptionToken が返された場合も、2 回目の時点で止めること。"""
+    fake = install_requests(
+        monkeypatch,
+        list_records(dc_record(1), token="token-a"),
+        list_records(dc_record(1), token="token-a"),
+    )
+
+    records, complete = fetch_oai_records_with_status(BASE_URL, max_records=None)
+
+    assert complete is False
+    assert len(fake.calls) == 2
+    assert [r["id"] for r in records] == [ident(1), ident(1)]
+    assert warnings_of(caplog) == [f"OAI_RESUMPTION_TOKEN_REPEATED | url={BASE_URL} | records=2"]
 
 
 def test_fetch_with_status_no_records_match(monkeypatch, caplog):

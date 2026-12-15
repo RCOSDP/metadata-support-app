@@ -4,13 +4,18 @@ import logging
 import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlencode
-from xml.etree import ElementTree as ET
 
 import requests
+from defusedxml import DefusedXmlException
+from defusedxml import ElementTree as ET
 
 from metadata_support.app.custom.external_repositories import load_repositories
 
 logger = logging.getLogger(__name__)
+
+# 外部リポジトリの応答を XML として読めないときの例外。defusedxml は、実体の宣言（<!ENTITY>）などを含む XML を
+# DefusedXmlException（ParseError ではない）で拒否するため、両方を同じ「XML として読めない」として扱う
+XML_PARSE_ERRORS = (ET.ParseError, DefusedXmlException)
 
 # OAI-PMH namespaces
 NS = {
@@ -391,7 +396,7 @@ def fetch_jpcoar_record(
 
     try:
         root = ET.fromstring(resp.content)
-    except ET.ParseError as e:
+    except XML_PARSE_ERRORS as e:
         logger.warning("Failed to parse jpcoar XML for %s: %s", identifier, e)
         return None
 
@@ -422,9 +427,11 @@ def fetch_oai_records_with_status(
       - True : resumptionToken がなくなるまで取得できた（max_records を指定した場合はその件数に達した）。
                該当するレコードがない（OAI-PMH のエラー noRecordsMatch）場合も、0 件で True とする
       - False: 途中で止まった（通信の失敗・タイムアウト、HTTP のエラー、XML として読めない、
-               noRecordsMatch 以外の OAI-PMH のエラー、ListRecords がない）。それまでに取得できた分を返す
+               noRecordsMatch 以外の OAI-PMH のエラー、ListRecords がない、取得済みの resumptionToken が
+               再び返された）。それまでに取得できた分を返す
     """
     records = []
+    seen_tokens: set[str] = set()
     params = {
         "verb": "ListRecords",
         "metadataPrefix": metadata_prefix,
@@ -448,7 +455,7 @@ def fetch_oai_records_with_status(
 
         try:
             root = ET.fromstring(resp.content)
-        except ET.ParseError as e:
+        except XML_PARSE_ERRORS as e:
             logger.warning("Failed to parse OAI-PMH XML from %s: %s", base_url, e)
             return records, False
 
@@ -481,11 +488,19 @@ def fetch_oai_records_with_status(
 
         # Check for resumptionToken
         token_el = list_records.find("oai:resumptionToken", NS)
-        if token_el is None or not (token_el.text or "").strip():
+        token = (token_el.text or "").strip() if token_el is not None else ""
+        if not token:
             return records, True
+        # 取得済みのトークンが再び返された場合は、同じページを繰り返し取得し続けないよう止める
+        if token in seen_tokens:
+            logger.warning(
+                "OAI_RESUMPTION_TOKEN_REPEATED | url=%s | records=%d", base_url, len(records),
+            )
+            return records, False
+        seen_tokens.add(token)
         params = {
             "verb": "ListRecords",
-            "resumptionToken": token_el.text.strip(),
+            "resumptionToken": token,
         }
 
     # max_records に達した

@@ -34,6 +34,80 @@ def test_output_base_name(filenames, expected):
     assert output_base_name(filenames) == expected
 
 
+@pytest.mark.parametrize(
+    ("filenames", "expected"),
+    [
+        (["a\x00b\x1fc\x7fd.pdf"], "metadata_abcd"),
+        (["調査\n報告\t書.pdf"], "metadata_調査報告書"),
+        (["report_.pdf"], "metadata_report_"),
+    ],
+    ids=["control_chars", "newline_and_tab", "trailing_underscore_kept_when_short"],
+)
+def test_output_base_name_removes_control_characters(filenames, expected):
+    """制御文字（改行・タブを含む）は除き、上限以内の名前は末尾の「_」も含めてそのままにすること。"""
+    assert output_base_name(filenames) == expected
+
+
+SURVEY = "第3回 地域社会における子育て支援と就労継続に関する全国パネル調査 "
+
+
+def test_output_base_name_keeps_name_within_limit():
+    """共通部分が上限（243 バイト）以内なら、日本語の長い名前でも切らないこと。"""
+    filenames = [SURVEY + "最終報告書.pdf", SURVEY + "調査票（本人票）.pdf"]
+    expected = "metadata_" + SURVEY + "最終報告書_" + SURVEY + "調査票（本人票）"
+    assert len(expected.encode("utf-8")) == 241
+    assert output_base_name(filenames) == expected
+
+
+def test_output_base_name_truncates_long_name():
+    """共通部分が上限を超える場合は、243 バイトまでに切り、末尾に残った「_」を除くこと。"""
+    filenames = [SURVEY + "最終報告書.pdf", SURVEY + "調査票（本人票）.pdf", SURVEY + "基礎集計表.pdf"]
+    name = output_base_name(filenames)
+    assert name == "metadata_" + SURVEY + "最終報告書_" + SURVEY + "調査票（本人票）"
+    assert len(name.encode("utf-8")) == 241
+
+
+@pytest.mark.parametrize(
+    ("length", "expected_length"),
+    [(243, 243), (244, 243), (300, 243)],
+    ids=["at_limit", "one_over", "far_over"],
+)
+def test_output_base_name_limit_boundary(length, expected_length):
+    """1 バイト文字だけの名前は、ちょうど 243 バイトまではそのまま、超えると 243 バイトに切ること。"""
+    filenames = ["a" * (length - len("metadata_")) + ".pdf"]
+    name = output_base_name(filenames)
+    assert len(name.encode("utf-8")) == expected_length
+    assert name == ("metadata_" + "a" * 300)[:expected_length]
+
+
+@pytest.mark.parametrize("prefix_len", [0, 1, 2])
+def test_output_base_name_does_not_cut_inside_a_character(prefix_len):
+    """3 バイトの文字の途中が上限にかかる場合は、その文字を含めずに切り、正しい UTF-8 のままにすること。"""
+    filenames = ["a" * prefix_len + "あ" * 100 + ".pdf"]
+    name = output_base_name(filenames)
+    encoded = name.encode("utf-8")
+    assert len(encoded) <= 243
+    assert len(encoded) > 243 - 3
+    assert encoded.decode("utf-8") == name
+    assert name.endswith("あ")
+
+
+@pytest.mark.parametrize("tail", ["_" * 5, " " * 5, "　" * 2, "_ _　"])
+def test_output_base_name_strips_trailing_separators_after_truncation(tail):
+    """切った後の末尾に残った「_」・半角空白・全角空白を除くこと。"""
+    head = "a" * (243 - len("metadata_") - len(tail.encode("utf-8")))
+    name = output_base_name([head + tail + "b" * 50 + ".pdf"])
+    assert name == "metadata_" + head
+
+
+def test_output_files_from_longest_base_name_fit_file_name_limit():
+    """上限まで長い共通部分から作った 3 つのファイル名は、どれも 255 バイト以内であること。"""
+    base = output_base_name(["a" * 400 + ".pdf"])
+    names = [f.name for f in OutputWriter.build_output_files(RESULTS, base)]
+    assert len(names) == 3
+    assert max(len(n.encode("utf-8")) for n in names) == 255
+
+
 # ── OutputWriter.create_csv ──
 def test_create_csv():
     """見出し（No・項目名・DDI-Cパス・生成結果）と項目ごとの行を持つ CSV を作り、カンマ・改行を含む値も 1 つのセルにすること。"""

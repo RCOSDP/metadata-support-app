@@ -78,9 +78,14 @@ class KeyFetcher:
 
 
 def _verify(token, public_pem, **kwargs):
+    kwargs.setdefault("expected_signer", SIGNER)
     kwargs.setdefault("fetch_key", KeyFetcher(public_pem))
     kwargs.setdefault("now", lambda: NOW)
     return ui.verify_alb_oidc_data(token, **kwargs)
+
+
+def _signer_in(region: str) -> str:
+    return f"arn:aws:elasticloadbalancing:{region}:123456789012:loadbalancer/app/test-alb/0123456789abcdef"
 
 
 # --- _b64url_decode ------------------------------------------------------------------
@@ -97,41 +102,39 @@ def test_b64url_decode_with_and_without_padding(data):
 
 
 def test_fetch_public_key_requests_regional_url_and_caches(monkeypatch):
-    """リージョンと鍵 ID から公開鍵の URL を組み立てて取得し、同じ鍵 ID の 2 回目以降は取得しないこと。"""
+    """リージョンと鍵 ID から公開鍵の URL を組み立て、リダイレクトに従わずに取得し、同じ鍵 ID の 2 回目以降は取得しないこと。"""
     calls = []
 
-    def fake_get(url, timeout):
-        calls.append((url, timeout))
-        return SimpleNamespace(text="PEM-TEXT", raise_for_status=lambda: None)
+    def fake_get(url, timeout, allow_redirects):
+        calls.append((url, timeout, allow_redirects))
+        return SimpleNamespace(status_code=200, text="PEM-TEXT")
 
     monkeypatch.setattr(requests, "get", fake_get)
 
     assert ui.fetch_public_key(REGION, KID) == "PEM-TEXT"
     assert ui.fetch_public_key(REGION, KID) == "PEM-TEXT"
-    assert calls == [(f"https://public-keys.auth.elb.{REGION}.amazonaws.com/{KID}", ui.PUBLIC_KEY_TIMEOUT_SEC)]
+    assert calls == [
+        (f"https://public-keys.auth.elb.{REGION}.amazonaws.com/{KID}", ui.PUBLIC_KEY_TIMEOUT_SEC, False),
+    ]
 
     ui.fetch_public_key(REGION, "other-kid")
     assert len(calls) == 2
 
 
-def test_fetch_public_key_raises_http_error_without_caching(monkeypatch):
-    """取得に失敗した（HTTP のエラー）場合は例外を送出し、失敗をキャッシュしないこと。"""
-    responses = []
+@pytest.mark.parametrize("status", [301, 302, 404, 500])
+def test_fetch_public_key_rejects_non_200_without_caching(monkeypatch, status):
+    """200 以外の応答（リダイレクト・HTTP のエラー）は ValueError を送出し、失敗をキャッシュしないこと。"""
+    statuses = [status, 200]
 
-    def raise_error():
-        raise requests.HTTPError("404 Not Found")
-
-    def fake_get(url, timeout):
-        resp = SimpleNamespace(text="PEM-TEXT", raise_for_status=raise_error if not responses else lambda: None)
-        responses.append(resp)
-        return resp
+    def fake_get(url, timeout, allow_redirects):
+        return SimpleNamespace(status_code=statuses.pop(0), text="PEM-TEXT")
 
     monkeypatch.setattr(requests, "get", fake_get)
 
-    with pytest.raises(requests.HTTPError):
+    with pytest.raises(ValueError, match=f"公開鍵を取得できません: HTTP {status}"):
         ui.fetch_public_key(REGION, KID)
     assert ui.fetch_public_key(REGION, KID) == "PEM-TEXT"
-    assert len(responses) == 2
+    assert statuses == []
 
 
 # --- verify_alb_oidc_data ------------------------------------------------------------
@@ -154,13 +157,30 @@ def test_verify_accepts_matching_expected_signer(private_key, public_pem):
     assert _verify(make_token(private_key), public_pem, expected_signer=SIGNER)["sub"] == "user-0001"
 
 
-def test_verify_rejects_other_signer(private_key, public_pem):
-    """署名者が expected_signer と一致しない場合は、公開鍵を取得せずに ValueError を送出すること。"""
+@pytest.mark.parametrize("expected_signer", [None, ""], ids=["none", "empty"])
+def test_verify_requires_expected_signer(private_key, public_pem, expected_signer):
+    """expected_signer（ALB の ARN）が空の場合は、正しい JWT でも公開鍵を取得せずに ValueError を送出すること。"""
     fetcher = KeyFetcher(public_pem)
-    other = SIGNER.replace("test-alb", "other-alb")
+
+    with pytest.raises(ValueError, match="ALB の ARN（環境変数 ALB_ARN）が設定されていません"):
+        _verify(make_token(private_key), public_pem, expected_signer=expected_signer, fetch_key=fetcher)
+    assert fetcher.calls == []
+
+
+@pytest.mark.parametrize(
+    "header_signer",
+    [SIGNER.replace("test-alb", "other-alb"), None, "", 12345],
+    ids=["other_alb", "no_signer", "empty_signer", "not_string"],
+)
+def test_verify_rejects_other_signer(private_key, public_pem, header_signer):
+    """署名者が expected_signer と一致しない（署名者がない場合を含む）JWT は、公開鍵を取得せずに ValueError を送出すること。"""
+    fetcher = KeyFetcher(public_pem)
+    header = {"alg": "ES256", "kid": KID}
+    if header_signer is not None:
+        header["signer"] = header_signer
 
     with pytest.raises(ValueError, match="署名者が想定した ALB ではありません"):
-        _verify(make_token(private_key), public_pem, expected_signer=other, fetch_key=fetcher)
+        _verify(make_token(private_key, header=header), public_pem, fetch_key=fetcher)
     assert fetcher.calls == []
 
 
@@ -186,24 +206,56 @@ def test_verify_rejects_non_es256(private_key, public_pem, alg):
 
 
 @pytest.mark.parametrize(
-    "header",
+    ("kid", "signer"),
     [
-        {"alg": "ES256", "signer": SIGNER},
-        {"alg": "ES256", "kid": "", "signer": SIGNER},
-        {"alg": "ES256", "kid": KID},
-        {"alg": "ES256", "kid": KID, "signer": None},
-        {"alg": "ES256", "kid": KID, "signer": "arn:aws:elasticloadbalancing"},
-        {"alg": "ES256", "kid": KID, "signer": SIGNER.replace("arn:", "urn:", 1)},
-        {"alg": "ES256", "kid": KID, "signer": "arn:aws:elasticloadbalancing::123456789012:lb"},
+        (None, SIGNER),
+        ("", SIGNER),
+        ("../other", SIGNER),
+        ("key?x=1", SIGNER),
+        ("key#frag", SIGNER),
+        ("key/../../x", SIGNER),
+        ("k" * 129, SIGNER),
+        ("キー", SIGNER),
+        (KID, "arn:aws:elasticloadbalancing"),
+        (KID, SIGNER.replace("arn:", "urn:", 1)),
+        (KID, _signer_in("")),
+        (KID, _signer_in("evil.example#")),
+        (KID, _signer_in("evil.example/x")),
+        (KID, _signer_in("ap-northeast-1.evil.example")),
+        (KID, _signer_in("AP-NORTHEAST-1")),
     ],
-    ids=["no_kid", "empty_kid", "no_signer", "null_signer", "short_arn", "not_arn", "empty_region"],
+    ids=[
+        "no_kid", "empty_kid", "kid_path", "kid_query", "kid_fragment", "kid_traversal", "kid_too_long",
+        "kid_non_ascii", "short_arn", "not_arn", "empty_region", "region_host_fragment", "region_host_path",
+        "region_other_domain", "region_uppercase",
+    ],
 )
-def test_verify_rejects_missing_kid_or_region(private_key, public_pem, header):
-    """鍵 ID がない、または署名者が ALB の ARN の形でなくリージョンを取り出せない場合は、ValueError を送出すること。"""
+def test_verify_rejects_invalid_kid_or_region(private_key, public_pem, kid, signer):
+    """鍵 ID がない・英数字とハイフン以外を含む・長すぎる場合や、署名者の ARN からリージョンを取り出せない・
+    リージョンの形式でない場合は、公開鍵の URL を組み立てる前に ValueError を送出すること。"""
     fetcher = KeyFetcher(public_pem)
-    with pytest.raises(ValueError, match="鍵 ID または署名者"):
-        _verify(make_token(private_key, header=header), public_pem, fetch_key=fetcher)
+    header = {"alg": "ES256", "signer": signer}
+    if kid is not None:
+        header["kid"] = kid
+
+    with pytest.raises(ValueError, match="鍵 ID または署名者（ALB の ARN）のリージョンがないか、形式が正しくありません"):
+        _verify(make_token(private_key, header=header), public_pem, expected_signer=signer, fetch_key=fetcher)
     assert fetcher.calls == []
+
+
+@pytest.mark.parametrize(
+    ("kid", "region"),
+    [("a", "us-gov-west-1"), ("k" * 128, "eu-central-2"), ("ABC-123-def", "ap-northeast-3")],
+    ids=["shortest_kid_gov_region", "longest_kid", "mixed_case_kid"],
+)
+def test_verify_accepts_valid_kid_and_region_formats(private_key, public_pem, kid, region):
+    """英数字とハイフンだけの鍵 ID（1〜128 文字）と、AWS のリージョンの形式の値は受け付け、その値で公開鍵を取得すること。"""
+    fetcher = KeyFetcher(public_pem)
+    signer = _signer_in(region)
+    token = make_token(private_key, header={"alg": "ES256", "kid": kid, "signer": signer})
+
+    assert _verify(token, public_pem, expected_signer=signer, fetch_key=fetcher)["sub"] == "user-0001"
+    assert fetcher.calls == [(region, kid)]
 
 
 @pytest.mark.parametrize("length", [0, 63, 65, 72])
@@ -230,11 +282,11 @@ def test_verify_rejects_tampered_payload(private_key, public_pem):
 
 @pytest.mark.parametrize(
     ("exp", "ok"),
-    [(NOW - 1, False), (NOW, True), (NOW + 1, True), (str(NOW + 1), True), (None, True)],
+    [(NOW - 1, False), (NOW, True), (NOW + 1, True), (str(NOW + 1), True), (None, False)],
     ids=["expired", "just_now", "future", "string", "no_exp"],
 )
 def test_verify_checks_expiry(private_key, public_pem, exp, ok):
-    """有効期限（exp）が現在時刻より前なら ValueError を送出し、現在時刻ちょうど・以降・exp がない場合は受け付けること。"""
+    """有効期限（exp）がない、または現在時刻より前なら ValueError を送出し、現在時刻ちょうど・以降は受け付けること。"""
     claims = {"sub": "user-0001"}
     if exp is not None:
         claims["exp"] = exp
@@ -242,7 +294,7 @@ def test_verify_checks_expiry(private_key, public_pem, exp, ok):
     if ok:
         assert _verify(token, public_pem) == claims
     else:
-        with pytest.raises(ValueError, match="有効期限を過ぎています"):
+        with pytest.raises(ValueError, match="有効期限（exp）がないか、過ぎています"):
             _verify(token, public_pem)
 
 
@@ -262,7 +314,7 @@ def test_resolve_returns_none_without_header(headers, caplog):
 @pytest.mark.parametrize("key", ["x-amzn-oidc-data", "X-Amzn-Oidc-Data"])
 def test_resolve_returns_sub_from_header(private_key, public_pem, monkeypatch, key):
     """ヘッダー（小文字・先頭大文字のどちらの名前でも）の JWT を検証し、sub を文字列で返すこと。"""
-    monkeypatch.delenv("ALB_ARN", raising=False)
+    monkeypatch.setenv("ALB_ARN", SIGNER)
     token = make_token(private_key, claims={"sub": 12345, "exp": NOW + 60})
 
     user_id = ui.resolve_user_id({key: token}, fetch_key=KeyFetcher(public_pem), now=lambda: NOW)
@@ -284,19 +336,21 @@ def test_resolve_uses_alb_arn_env_as_expected_signer(private_key, public_pem, mo
     assert "USER_ID_UNVERIFIED | error=署名者が想定した ALB ではありません" in caplog.text
 
 
-def test_resolve_ignores_empty_alb_arn_env(private_key, public_pem, monkeypatch):
-    """環境変数 ALB_ARN が空の場合は、署名者を確かめずに検証すること。"""
-    monkeypatch.setenv("ALB_ARN", "")
-    received = {}
+@pytest.mark.parametrize("alb_arn", [None, ""], ids=["unset", "empty"])
+def test_resolve_returns_none_when_alb_arn_unset(private_key, public_pem, monkeypatch, caplog, alb_arn):
+    """ヘッダーがあっても、環境変数 ALB_ARN が未設定・空の場合は、正しい JWT でも公開鍵を取得せずに None を返し、警告に記録すること。"""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    if alb_arn is None:
+        monkeypatch.delenv("ALB_ARN", raising=False)
+    else:
+        monkeypatch.setenv("ALB_ARN", alb_arn)
+    fetcher = KeyFetcher(public_pem)
 
-    def fake_verify(token, **kwargs):
-        received.update(kwargs)
-        return {"sub": "user-0001"}
+    user_id = ui.resolve_user_id({"x-amzn-oidc-data": make_token(private_key)}, fetch_key=fetcher, now=lambda: NOW)
 
-    monkeypatch.setattr(ui, "verify_alb_oidc_data", fake_verify)
-
-    assert ui.resolve_user_id({"x-amzn-oidc-data": "token"}) == "user-0001"
-    assert received == {"expected_signer": None}
+    assert user_id is None
+    assert fetcher.calls == []
+    assert "USER_ID_UNVERIFIED | error=署名者を確かめる ALB の ARN（環境変数 ALB_ARN）が設定されていません" in caplog.text
 
 
 def test_resolve_prefers_explicit_expected_signer(monkeypatch):
@@ -318,7 +372,7 @@ def test_resolve_prefers_explicit_expected_signer(monkeypatch):
 def test_resolve_returns_none_when_verification_fails(public_pem, monkeypatch, caplog):
     """JWT を検証できない場合は例外にせず None を返し、理由を警告に記録すること。"""
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    monkeypatch.delenv("ALB_ARN", raising=False)
+    monkeypatch.setenv("ALB_ARN", SIGNER)
 
     assert ui.resolve_user_id({"x-amzn-oidc-data": "not-a-jwt"}, fetch_key=KeyFetcher(public_pem)) is None
     assert "USER_ID_UNVERIFIED | error=JWT の形式が正しくありません" in caplog.text
@@ -327,7 +381,7 @@ def test_resolve_returns_none_when_verification_fails(public_pem, monkeypatch, c
 def test_resolve_returns_none_when_key_fetch_fails(private_key, monkeypatch, caplog):
     """公開鍵を取得できない場合（通信の失敗など）も、例外にせず None を返し、警告に記録すること。"""
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    monkeypatch.delenv("ALB_ARN", raising=False)
+    monkeypatch.setenv("ALB_ARN", SIGNER)
 
     def failing_fetch(region, kid):
         raise requests.ConnectionError("接続できません")
@@ -344,7 +398,7 @@ def test_resolve_returns_none_when_key_fetch_fails(private_key, monkeypatch, cap
 def test_resolve_returns_none_without_sub(private_key, public_pem, monkeypatch, caplog, claims):
     """検証できても sub がない・空の場合は None を返し、警告に記録すること。"""
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    monkeypatch.delenv("ALB_ARN", raising=False)
+    monkeypatch.setenv("ALB_ARN", SIGNER)
     token = make_token(private_key, claims=claims)
 
     user_id = ui.resolve_user_id({"x-amzn-oidc-data": token}, fetch_key=KeyFetcher(public_pem), now=lambda: NOW)

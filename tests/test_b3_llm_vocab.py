@@ -149,7 +149,7 @@ def test_convert_to_vocab_with_bedrock_model_and_fake_llm(monkeypatch, field, ex
     monkeypatch.setattr(litellm, "completion", fake_llm)
     monkeypatch.setattr(bedrock_extractor._thread_state, "last_usage", None, raising=False)
     tracker = TokenUsageTracker()
-    model = _BedrockModel("bedrock/global.anthropic.claude-sonnet-5-5", tracker=tracker)
+    model = _BedrockModel("bedrock/jp.anthropic.claude-sonnet-5-5", tracker=tracker)
 
     vocab = ["量的調査", "質的調査"] if field == "データタイプ" else VOCAB
     result = make_processor(model).convert_to_vocab(field, "本文。", vocab)
@@ -157,4 +157,4 @@ def test_convert_to_vocab_with_bedrock_model_and_fake_llm(monkeypatch, field, ex
     assert result["converted"] == expected  # 調査方法は FakeLLM の既定値、それ以外は語彙リストの先頭
     assert [c["kind"] for c in fake_llm.calls] == ["vocab_convert"]
     assert result["usage"]["purpose"] == "vocab_convert"
-    assert tracker.snapshot()[("bedrock/global.anthropic.claude-sonnet-5-5", "vocab_convert")]["calls"] == 1
+    assert tracker.snapshot()[("bedrock/jp.anthropic.claude-sonnet-5-5", "vocab_convert")]["calls"] == 1
