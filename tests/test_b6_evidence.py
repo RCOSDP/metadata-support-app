@@ -25,7 +25,6 @@ from metadata_support.app.custom.evidence import (
     EvidenceBuilder,
     _context_html,
     _is_empty_value,
-    _split_values,
     _to_jsonable,
     chunk_refs_from_df,
     describe_template_files,
@@ -124,7 +123,7 @@ def test_chunk_refs_from_df_empty():
     assert chunk_refs_from_df(df) == []
 
 
-# ── 値の判定・分割・JSON 化 ──
+# ── 値の判定・JSON 化 ──
 @pytest.mark.parametrize(
     ("value", "expected"),
     [(None, True), ("", True), ("  ", True), ("該当なし", True), (" 該当なし ", True), ("値", False), (0, False)],
@@ -132,15 +131,6 @@ def test_chunk_refs_from_df_empty():
 def test_is_empty_value(value, expected):
     """None・空白のみ・「該当なし」を値なしと判定すること。"""
     assert _is_empty_value(value) is expected
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [("A; B ;; C", ["A", "B", "C"]), ("", []), (None, []), ("単一", ["単一"])],
-)
-def test_split_values(value, expected):
-    """「;」で分け、前後の空白を除き、空の要素を除くこと。"""
-    assert _split_values(value) == expected
 
 
 class _Dumpable:
@@ -295,6 +285,44 @@ def test_external_exact_match(value, expected_ids):
     assert [m["record_id"] for m in matches] == expected_ids
 
 
+# 値を全角の「；」で区切った外部レコード
+FULLWIDTH_SEPARATED_RECORD = {
+    "source": "RUDA",
+    "record_id": "ruda-0004",
+    "title": "架空調査2021",
+    "fields": {"トピック": "人口移動；架空トピック2", "母集団": "全国の成人；全国の高齢者"},
+}
+
+
+def test_external_entries_filters_by_values_separated_by_fullwidth_semicolon():
+    """外部レコードの値が全角の「；」で区切られていても、値ごとに分けて only_values と照合すること。
+
+    返す値は外部レコードの表記のままとする。
+    """
+    b = _builder(external_records=[*EXTERNAL_RECORDS, FULLWIDTH_SEPARATED_RECORD])
+    entries = b._external_entries("トピック", only_values=["架空トピック2"])
+    assert [(e["record_id"], e["value"]) for e in entries] == [("ruda-0004", "人口移動；架空トピック2")]
+    assert [e["record_id"] for e in b._external_entries("トピック", only_values=["人口移動"])] == [
+        "CSRDA:oai:fake:0001", "ruda-0004",
+    ]
+    assert b._external_entries("トピック", only_values=["人口移動；架空トピック2"]) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_ids"),
+    [
+        ("全国の成人；全国の高齢者", ["CSRDA:oai:fake:0001", "ruda-0004"]),
+        ("全国の高齢者；全国の成人", ["CSRDA:oai:fake:0001", "ruda-0004"]),
+        ("全国の高齢者; 全国の成人", ["CSRDA:oai:fake:0001", "ruda-0004"]),
+        ("全国の成人；全国の学生", []),
+    ],
+)
+def test_external_exact_match_with_fullwidth_semicolon(value, expected_ids):
+    """値と外部レコードの値のどちらかが全角の「；」で区切られていても、値の要素がすべて含まれるレコードを返すこと。"""
+    b = _builder(external_records=[*EXTERNAL_RECORDS, FULLWIDTH_SEPARATED_RECORD])
+    assert [m["record_id"] for m in b._external_exact_match("母集団", value)] == expected_ids
+
+
 # ── build_field ──
 def test_build_field_document():
     """その項目と判定されたチャンクから生成した値は、種別「document」とし、参照チャンクと前後文脈を記録すること。"""
@@ -415,11 +443,67 @@ def test_build_field_vocab_converted_but_empty_value():
 
 
 def test_build_field_vocab_not_converted():
-    """統制語彙に変換できなかった項目は、種別「none」とし、変換できなかった旨を注記すること。"""
+    """統制語彙に変換できなかった項目で値がない場合は、種別「none」とし、変換できなかった旨を注記すること。"""
     b = _builder(values={"調査方法": "該当なし"}, vocab_sources={"調査方法": [_ref(3)]})
     record = b.build_field(_field("調査方法"))
     assert record["derivation"] == DERIVATION_NONE
     assert record["note"] == "入力文書の記述を統制語彙に変換できませんでした。"
+
+
+def test_build_field_vocab_not_converted_with_value():
+    """統制語彙に変換できなかった項目に値がある場合は（参照する記述なしで生成した値）、種別「no_reference」とし、
+    変換できなかった旨と、推定の可能性を注記すること。"""
+    b = _builder(values={"調査方法": "個別面接法"}, vocab_sources={"調査方法": [_ref(3)]},
+                 external_records=EXTERNAL_RECORDS)
+    record = b.build_field(_field("調査方法"))
+    assert record["derivation"] == DERIVATION_NO_REFERENCE
+    assert record["note"] == (
+        "入力文書の記述を統制語彙に変換できませんでした。 値は LLM が外部レコードの例示等から推定した可能性があります。"
+    )
+    assert len(record["vocab_original"]) == 1
+
+
+def test_build_field_vocab_not_converted_with_value_matching_external():
+    """統制語彙に変換できなかった項目の値が外部レコードの値と一致する場合は、種別「external」とすること。"""
+    b = _builder(values={"トピック": "人口移動"}, vocab_sources={"トピック": [_ref(3)]},
+                 external_records=EXTERNAL_RECORDS)
+    record = b.build_field(_field("トピック"))
+    assert record["derivation"] == DERIVATION_EXTERNAL
+    assert [e["record_id"] for e in record["external"]] == ["CSRDA:oai:fake:0001"]
+    assert record["note"] == (
+        "入力文書の記述を統制語彙に変換できませんでした。 "
+        "値が外部リポジトリのレコードの値と一致するため、外部レコード由来とみなしています。"
+    )
+
+
+def test_build_field_vocab_dropped_values():
+    """統制語彙のリストにないため除いた値がある項目は、除いた値をすべて注記すること。"""
+    b = _builder(
+        values={"調査方法": "個別面接法"},
+        vocab_sources={"調査方法": [_ref(3, "調査方法")]},
+        vocab_converted={"調査方法": "個別面接法"},
+        vocab_dropped={"調査方法": ["面接", "郵送調査"]},
+    )
+    record = b.build_field(_field("調査方法"))
+    assert record["derivation"] == DERIVATION_VOCAB
+    assert record["note"] == (
+        "入力文書の記述を統制語彙「個別面接法」に変換しています。 "
+        "生成した値のうち、統制語彙のリストにない値（「面接」「郵送調査」）を除いています。"
+    )
+
+
+def test_build_field_vocab_dropped_values_leaving_no_value():
+    """リストにない値を除いて値がなくなった項目は、種別「none」とし、除いた値を注記すること。"""
+    b = _builder(values={"アクセス権": "該当なし"}, vocab_dropped={"アクセス権": ["https://example.org/access"]})
+    record = b.build_field(_field("アクセス権"))
+    assert record["derivation"] == DERIVATION_NONE
+    assert record["note"] == (
+        "この項目に該当すると判定された記述が入力文書中にありませんでした。 "
+        "生成した値のうち、統制語彙のリストにない値（「https://example.org/access」）を除いています。"
+    )
+    # 除いた値の一覧が空の項目には注記しない
+    assert "統制語彙" not in _builder(values={"トピック": "人口"}, vocab_dropped={"トピック": []}).build_field(
+        _field("トピック"))["note"]
 
 
 def test_build_field_external_derived():

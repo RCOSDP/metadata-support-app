@@ -157,6 +157,112 @@ def test_extract_without_background_without_desc_and_rules():
     assert prompt.endswith("## Text:\n\n\n")
 
 
+# ── Text がない場合の生成ルール ──
+COMMON_RULES = (
+    "## 生成ルール\n"
+    "- 該当する情報が複数ある場合は「;」（セミコロン）で区切って1つの文字列として回答してください。\n"
+    "- 文の途中で切れた不完全な文章ではなく、意味が通じる簡潔な表現で回答してください。\n"
+    "- Textが無い場合や該当する情報がない場合は該当なしと回答してください。\n"
+    "- Textがある場合は必ず生成してください。Textがあるのに該当なしと回答するのは誤りです。\n"
+    "- 回答はJSON形式のみとし、前置きや説明文は含めないでください。\n"
+)
+NO_TEXT_RULE_WITH_BACKGROUND = (
+    "- 今回はTextがありません（入力文書に「回収率」に該当する記述がありません）。"
+    "参考例に「回収率」の項目があればその値を、なければ「該当なし」を、出力形式のJSONで回答してください。\n"
+)
+NO_TEXT_RULE_WITHOUT_BACKGROUND = (
+    "- 今回はTextがありません（入力文書に「回収率」に該当する記述がありません）。"
+    "「該当なし」を出力形式のJSONで回答してください。\n"
+)
+
+
+def _expected_prompt_with_background(text: str, no_text_rule: str = "") -> str:
+    return (
+        "## 指示\n"
+        "以下のTextは論文または調査報告書から検索された抜粋です。\n"
+        "参考例は外部リポジトリから取得した類似調査のメタデータ全項目で、各参考例には対応する調査のタイトルが付与されています。\n"
+        "下記の「調査名」は今回のTextに対応する調査の名称です。調査名と最も近いタイトルを持つ参考例を優先して参照し、\n"
+        "参考例の中から「回収率」（有効回収率）に該当する項目の値を抽出して生成してください。\n"
+        "\n"
+        + COMMON_RULES
+        + "- Textに情報が無く、参考例に「回収率」の項目がある場合は必ずその値をそのまま生成してください。参考例はこの場合以外では利用しません。\n"
+        "- 参考例が複数ある場合は、下記「調査名」と最も近いタイトルを持つ参考例を優先してください。\n"
+        + no_text_rule
+        + "- 数値で答える\n"
+        "\n"
+        "## 調査名\n"
+        "架空調査2020\n"
+        "\n"
+        "## 参考例\n"
+        "回収率: 70%\n"
+        "\n"
+        "\n"
+        "## 出力形式\n"
+        '{ "回収率": "生成した値" }\n'
+        "\n"
+        "\n"
+        "## Text:\n"
+        f"{text}\n"
+        "\n"
+    )
+
+
+def _expected_prompt_without_background(text: str, no_text_rule: str = "") -> str:
+    return (
+        "## 指示\n"
+        "以下のTextは論文または調査報告書から検索された抜粋です。\n"
+        "この中から「回収率」（有効回収率）に該当する情報を生成してください。\n"
+        "\n"
+        + COMMON_RULES
+        + no_text_rule
+        + "- 数値で答える\n"
+        "\n"
+        "## 出力形式\n"
+        '{ "回収率": "抽出した値" }\n'
+        "\n"
+        "\n"
+        "## Text:\n"
+        f"{text}\n"
+        "\n"
+    )
+
+
+def _prompt_with_background(text: str) -> str:
+    ex, model = _extractor('{"回収率": "65%"}')
+    ex.extract(
+        text=text, target_class="回収率", target_class_desc="有効回収率", background_text="回収率: 70%",
+        rules=["数値で答える"], survey_name="架空調査2020",
+    )
+    return model.prompts[0]
+
+
+def _prompt_without_background(text: str) -> str:
+    ex, model = _extractor('{"回収率": "65%"}')
+    ex.extract(text=text, target_class="回収率", target_class_desc="有効回収率", rules=["数値で答える"])
+    return model.prompts[0]
+
+
+@pytest.mark.parametrize("text", ["回収率は65%であった。", " 回収率は65%であった。\n"])
+def test_prompts_with_text_have_no_no_text_rule(text):
+    """Text がある場合は、Text がないことを示すルールを加えず、参考例の有無それぞれのプロンプトを従来どおりに作ること。"""
+    assert _prompt_with_background(text) == _expected_prompt_with_background(text)
+    assert _prompt_without_background(text) == _expected_prompt_without_background(text)
+
+
+@pytest.mark.parametrize("text", ["", " \n　\t"])
+def test_prompt_with_background_adds_no_text_rule_when_text_is_empty(text):
+    """参考例がある場合、Text が空（空白だけを含む場合を含む）なら、参考例の値か「該当なし」を JSON で答えるルールを
+    既存の生成ルールの後・追加のルールの前に加え、Text の欄はそのままにすること。"""
+    assert _prompt_with_background(text) == _expected_prompt_with_background(text, NO_TEXT_RULE_WITH_BACKGROUND)
+
+
+@pytest.mark.parametrize("text", ["", " \n　\t"])
+def test_prompt_without_background_adds_no_text_rule_when_text_is_empty(text):
+    """参考例がない場合、Text が空（空白だけを含む場合を含む）なら、「該当なし」を JSON で答えるルールを
+    既存の生成ルールの後・追加のルールの前に加え、Text の欄はそのままにすること。"""
+    assert _prompt_without_background(text) == _expected_prompt_without_background(text, NO_TEXT_RULE_WITHOUT_BACKGROUND)
+
+
 # ── serialize ──
 def test_serialize_string_object_as_is():
     """object が文字列の場合は、そのまま返すこと。"""

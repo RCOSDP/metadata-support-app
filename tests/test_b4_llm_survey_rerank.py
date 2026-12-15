@@ -13,7 +13,7 @@ import pytest
 from conftest import FakeLLM
 
 from metadata_support.app.custom import llm as llm_module
-from metadata_support.app.custom.llm import LLMProcessor, _empty_usage
+from metadata_support.app.custom.llm import LLMProcessor, _empty_usage, _strip_enclosing_quotes
 from metadata_support.extract import bedrock_extractor
 from metadata_support.extract.bedrock_extractor import TokenUsageTracker, _BedrockModel, _BedrockResponse
 
@@ -79,6 +79,7 @@ def test_extract_survey_name_mechanical(caplog):
         "prompt": "",
         "response": "",
         "usage": _empty_usage("survey_name"),
+        "excluded": [],
     }
     assert "SURVEY_NAME_MECHANICAL | file=a.pdf | count=3" in caplog.text
 
@@ -136,6 +137,7 @@ def test_extract_survey_name_llm_prompt_and_result(caplog):
         "prompt": call["text"],
         "response": "社会意識調査\n全国生活調査",
         "usage": dict(USAGE, call=1),
+        "excluded": [],
     }
     assert "SURVEY_NAME_EXTRACT_START | file=a.pdf" in caplog.text
     assert "SURVEY_NAME_EXTRACT_DONE | file=a.pdf | count=2 | names=社会意識調査; 全国生活調査" in caplog.text
@@ -157,9 +159,127 @@ def test_extract_survey_name_cleans_llm_response_lines():
     assert result["names"] == ["社会意識調査", "全国生活調査", "地域比較調査"]
 
 
-@pytest.mark.parametrize("response", ["該当なし", "# 調査名\n\n- 「該当なし」"])
+@pytest.mark.parametrize("name, expected", [
+    ("「「はたらく」意識に関するアンケート，2003」", "「はたらく」意識に関するアンケート，2003"),
+    ("「はたらく」意識に関するアンケート，2003", "「はたらく」意識に関するアンケート，2003"),
+    ("「社会意識調査」", "社会意識調査"),
+    ("「社会意識調査」と「全国生活調査」", "「社会意識調査」と「全国生活調査」"),
+    ("「」", ""),
+    ("「「社会意識調査」」", "「社会意識調査」"),
+    ("『「社会意識調査」』", "「社会意識調査」"),
+    ("　「 社会意識調査 」 ", "社会意識調査"),
+    ('"社会意識調査"', "社会意識調査"),
+    ("'社会意識調査'", "社会意識調査"),
+    ("\"社会意識調査'", "\"社会意識調査'"),
+    ("「社会意識調査", "「社会意識調査"),
+    ("社会意識調査」", "社会意識調査」"),
+    ('"', '"'),
+    ("", ""),
+])
+def test_strip_enclosing_quotes(name, expected):
+    """前後の空白を除き、名前全体を囲む括弧（対応する「」『』）か同じ引用符の組があれば、外側の 1 組だけを除くこと。
+
+    名前の一部の括弧、左右の違う引用符、閉じ括弧のない括弧は残す。
+    """
+    assert _strip_enclosing_quotes(name) == expected
+
+
+def test_extract_survey_name_keeps_brackets_that_are_part_of_name():
+    """応答の行の両端の括弧は、名前全体を囲む場合だけ除き、名前の一部の括弧は残すこと。"""
+    response = "\n".join([
+        "「はたらく」意識に関するアンケート，2003",
+        "- 「「はたらく」意識に関するアンケート，2003」",
+        "「社会意識調査」と「全国生活調査」",
+    ])
+    result = make_processor(FakeModel(response)).extract_survey_name("本文。")
+    assert result["names"] == ["「はたらく」意識に関するアンケート，2003", "「社会意識調査」と「全国生活調査」"]
+    assert result["excluded"] == []
+
+
+# 調査名のほかに文（行末が「。」）を含む応答
+JLPS = "働き方とライフスタイルの変化に関する全国調査2007"
+SENTENCE_RESPONSES = [
+    (f"JLPS-2007 の調査名は「{JLPS}」です。\n\n{JLPS}", [JLPS], 1),
+    (
+        "JLPS-2007 に関する論文の見出しには「東京大学社会科学研究所 パネル調査プロジェクト」とあり、"
+        f"本文中の正式な調査名は「{JLPS}」です。\n\n{JLPS}",
+        ["東京大学社会科学研究所 パネル調査プロジェクト", JLPS],
+        2,
+    ),
+    (f"JLPS-2007 に関する調査名を抽出します。\n{JLPS}\nJLPS-2007", [JLPS, "JLPS-2007"], 0),
+]
+
+
+@pytest.mark.parametrize("response, names, extracted", SENTENCE_RESPONSES)
+def test_extract_survey_name_does_not_use_sentence_as_name(caplog, response, names, extracted):
+    """行末が「。」の行は文とみなし、文の中の「」で囲まれた部分だけを調査名の候補にして、文は excluded に入れること。
+
+    INFO のログには文の件数と文から取り出した調査名の件数だけを出し、文は DEBUG のログにだけ出す。
+    """
+    sentence = response.splitlines()[0]
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        result = make_processor(FakeModel(response)).extract_survey_name("本文。", "a.pdf")
+    assert result["method"] == "llm"
+    assert result["names"] == names
+    assert result["excluded"] == [sentence]
+    info = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert f"SURVEY_NAME_SENTENCE | file=a.pdf | sentences=1 | extracted={extracted}" in info
+    assert not any(sentence in m for m in info)
+    debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert debug == [f"SURVEY_NAME_SENTENCE_TEXT | file=a.pdf | sentences={sentence}"]
+
+
+@pytest.mark.parametrize("response, expected", [
+    ("調査名は「「はたらく」意識に関するアンケート，2003」です。", ["「はたらく」意識に関するアンケート，2003"]),
+    ("調査名は「『社会意識調査』」です。", ["社会意識調査"]),
+    ("「調査名は「社会意識調査」と「全国生活調査です。", ["社会意識調査"]),
+    ("調査名は「」でも「該当なし」でもなく『社会意識調査』です。", ["社会意識調査"]),
+])
+def test_extract_survey_name_takes_bracketed_parts_of_sentence(response, expected):
+    """文の中の最も外側の「」『』の中身から両端の括弧・引用符を除いて調査名にすること。
+
+    対応する閉じ括弧のない開き括弧は読み飛ばし、空の括弧と「該当なし」は調査名にしない。
+    """
+    result = make_processor(FakeModel(response)).extract_survey_name("本文。")
+    assert result["method"] == "llm"
+    assert result["names"] == expected
+    assert result["excluded"] == [response]
+
+
+def test_extract_survey_name_uses_sentence_when_no_name_is_found(sleeps, caplog):
+    """文の行しかなく、文から調査名を取り出せず、「該当なし」とも答えていない場合は、文をそのまま調査名にし、excluded を空にすること。"""
+    sentence = "JLPS-2007 に関する調査名を抽出します。"
+    model = FakeModel(f"{sentence}\n- {sentence}")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        result = make_processor(model).extract_survey_name("本文。", "a.pdf")
+    assert result["method"] == "llm"
+    assert result["names"] == [sentence]
+    assert result["excluded"] == []
+    assert len(model.calls) == 1
+    assert sleeps == []
+    assert "SURVEY_NAME_SENTENCE | file=a.pdf | sentences=1 | extracted=0" in caplog.text
+
+
+def test_extract_survey_name_not_found_with_sentence(sleeps, caplog):
+    """「該当なし」と文だけを返した場合は、調査名なし（method は not_found）とし、文を excluded に入れること。"""
+    sentence = "テキストには調査名にあたる記述が見当たりません。"
+    model = FakeModel(f"{sentence}\n該当なし")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        result = make_processor(model).extract_survey_name("本文。", "a.pdf")
+    assert result["method"] == "not_found"
+    assert result["names"] == []
+    assert result["excluded"] == [sentence]
+    assert sleeps == []
+    assert "SURVEY_NAME_SENTENCE | file=a.pdf | sentences=1 | extracted=0" in caplog.text
+    assert "SURVEY_NAME_NOT_FOUND | file=a.pdf" in caplog.text
+
+
+@pytest.mark.parametrize("response", ["該当なし", "# 調査名\n\n- 「該当なし」", "該当なし。"])
 def test_extract_survey_name_returns_no_name_when_llm_answers_none(sleeps, caplog, response):
-    """LLM が指示どおり「該当なし」と答えた場合は、再試行せず（待たず）、調査名なし（method は not_found）として返すこと。"""
+    """LLM が指示どおり「該当なし」と答えた場合は、再試行せず（待たず）、調査名なし（method は not_found）として返すこと。
+
+    末尾に「。」を付けた「該当なし。」も同じに扱い、文とはみなさない。
+    """
     model = FakeModel(response)
     text = "本報告書は全国の成人を対象とする。"
     with caplog.at_level(logging.INFO, logger=LOGGER):
@@ -171,11 +291,13 @@ def test_extract_survey_name_returns_no_name_when_llm_answers_none(sleeps, caplo
         "prompt": model.calls[0]["text"],
         "response": response,
         "usage": dict(USAGE, call=1),
+        "excluded": [],
     }
     assert len(model.calls) == 1
     assert sleeps == []
     assert "SURVEY_NAME_NOT_FOUND | file=a.pdf" in caplog.text
     assert "SURVEY_NAME_EXTRACT_RETRY" not in caplog.text
+    assert "SURVEY_NAME_SENTENCE" not in caplog.text
 
 
 def test_extract_survey_name_retries_when_no_name(sleeps, caplog):
@@ -202,6 +324,7 @@ def test_extract_survey_name_falls_back_to_text(sleeps, caplog):
     assert result["prompt"] == model.calls[0]["text"]
     assert result["response"] == "- 「」"
     assert result["usage"] == dict(USAGE, call=3)
+    assert result["excluded"] == []
     assert sleeps == [5, 10]
     assert "SURVEY_NAME_EXTRACT_ERROR | file=a.pdf | error=empty survey name" in caplog.text
 

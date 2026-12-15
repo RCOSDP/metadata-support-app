@@ -85,6 +85,12 @@ class BasicExtractor(Extractor):
 - Textに情報が無く、参考例に「{target_class}」の項目がある場合は必ずその値をそのまま生成してください。参考例はこの場合以外では利用しません。
 - 参考例が複数ある場合は、下記「調査名」と最も近いタイトルを持つ参考例を優先してください。
 """
+        # Text が空だと JSON ではなく本文を求める文章で答えるモデルがあるため、回答の仕方を明示する
+        if not text.strip():
+            prompt += (
+                f"- 今回はTextがありません（入力文書に「{target_class}」に該当する記述がありません）。"
+                f"参考例に「{target_class}」の項目があればその値を、なければ「該当なし」を、出力形式のJSONで回答してください。\n"
+            )
         if rules:
             for rule in rules:
                 prompt += f"- {rule}\n\n"
@@ -127,6 +133,12 @@ class BasicExtractor(Extractor):
 - Textがある場合は必ず生成してください。Textがあるのに該当なしと回答するのは誤りです。
 - 回答はJSON形式のみとし、前置きや説明文は含めないでください。
 """
+        # Text が空だと JSON ではなく本文を求める文章で答えるモデルがあるため、回答の仕方を明示する
+        if not text.strip():
+            prompt += (
+                f"- 今回はTextがありません（入力文書に「{target_class}」に該当する記述がありません）。"
+                "「該当なし」を出力形式のJSONで回答してください。\n"
+            )
         if rules:
             for rule in rules:
                 prompt += f"- {rule}\n"

@@ -5,9 +5,11 @@ conftest.py の app_harness で LLM・ファイルアップロード・外部リ
 調査名の抽出と外部データの検索、項目の生成、処理ログ・ダウンロード用ファイルの出力）での分岐を確かめる。
 生成記録・処理ログの保存と S3 への出力は test_app_run_log.py で確かめている。
 """
+import csv
 import html
 import json
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +18,7 @@ from streamlit.runtime.scriptrunner import StopException
 
 from conftest import SAMPLE_PDF_PAGES, FakeUploadedFile, make_pdf
 from metadata_support.app.custom.bm25_preload import BM25PreloadStore
+from metadata_support.app.custom.config import METADATA_FIELDS
 from metadata_support.app.custom.llm import LLMProcessor
 from metadata_support.app.custom.run_log import RunRecorder
 from metadata_support.app.custom.text_extractor import PDFTextExtractor
@@ -28,6 +31,9 @@ ABORT_MESSAGE = (
     "アップロードしたPDFから文字を読み取れなかったため、生成を中止しました"
     "（文字認識〈OCR〉でも読み取れませんでした）。"
 )
+# 処理ログの区切りの線（ブロック内の区切りと、ブロックの終わり）
+SEP = "-" * 40
+END = "=" * 80
 
 
 # ── 補助 ──────────────────────────────────────────────
@@ -59,6 +65,14 @@ def read_log(harness, name: str) -> str:
 
 def read_evidence(harness) -> dict:
     return json.loads(read_log(harness, "evidence.json"))
+
+
+def extracted_fields(harness) -> list[str]:
+    """項目の生成（Phase 1・2）で LLM に渡した項目名を返す（「その他のタイトル」は「タイトル」として渡す）。"""
+    return [
+        re.search(r'## 出力形式\n\{ "(.+?)": "', c["prompt"]).group(1)
+        for c in harness.llm.calls_of("field_extract")
+    ]
 
 
 def buttons(harness):
@@ -292,14 +306,201 @@ def test_vocabulary_conversion_selects_chunks_per_field(app_harness):
 
     values = displayed_values(app_harness)
     topic_vocab = vocab_prompts["トピック"].split("## 統制語彙リスト\n", 1)[1].splitlines()[0].removeprefix("- ")
-    assert values["トピック"] == "トピックの生成値"  # 変換済みの値（topic_vocab）を参照して生成する
+    # 変換できた項目は、変換の結果（FakeLLM は語彙リストの先頭を返す）をそのまま値にし、項目の生成の LLM に渡さない
+    assert values["トピック"] == topic_vocab
+    assert values["データタイプ"] == "量的調査: ミクロデータ"
+    assert "トピック" not in extracted_fields(app_harness)
+    assert "データタイプ" not in extracted_fields(app_harness)
     assert topic_vocab in read_log(app_harness, "log3_field_matching.txt")
+    # 変換の結果が「該当なし」の項目は変換できなかったものとし、参照する記述なしで生成する
+    assert "調査方法" in extracted_fields(app_harness)
     assert values["調査方法"] == "該当なし"
     assert values["調査機器"] == "調査機器の生成値"  # 調査機器は調査方法の原文を参照する
     assert values["アクセス権"] == "該当なし"
     assert values["寄託者"] == "該当なし"
     log6 = read_log(app_harness, "log6_vocab_prompt.txt")
     assert log6.count("【変換 ") == 3
+    # 「該当なし」はリストにない値として数えない
+    assert (
+        f"【回答】\n該当なし\n{SEP}\n【語彙リストとの照合の結果（メタデータに使う値）】\n"
+        f"（リスト内の値がないため変換しない）\n{END}"
+    ) in log6
+    assert "（リストにない値を除外：" not in log6
+
+
+def test_vocabulary_conversion_result_is_output_without_field_extraction(app_harness, caplog):
+    """統制語彙に変換できた項目は、変換の結果を値にし、項目の生成（Phase 2）の LLM には渡さないこと。
+
+    処理ログ（log4・log6）と根拠情報には、LLM を使わずに変換の結果を使ったことを記録する。
+    """
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    llm = app_harness.llm
+    assert displayed_values(app_harness)["調査方法"] == "個別面接法"
+    # 項目の生成の LLM には、関連情報（外部データから作る）と調査方法（変換の結果を使う）以外の項目を渡す
+    fields = extracted_fields(app_harness)
+    assert "調査方法" not in fields and "調査機器" in fields
+    assert len(fields) == len(METADATA_FIELDS) - 2
+    log1 = read_log(app_harness, "log1_settings.txt")
+    assert f"[項目抽出 (purpose=field_extract)]\n  呼び出し回数: {len(METADATA_FIELDS) - 2}\n" in log1
+    assert f"合計呼び出し回数: {len(llm.calls)}\n" in log1
+
+    log4 = read_log(app_harness, "log4_llm_prompt.txt")
+    assert (
+        f"【項目: 調査方法】 (LLM未使用)\n{SEP}\n【プロンプト】\n(LLM未使用 / 統制語彙への変換の結果)\n{SEP}\n"
+        f"【LLM生レスポンス】\n個別面接法\n{SEP}\n【抽出結果】\n個別面接法\n"
+    ) in log4
+    log6 = read_log(app_harness, "log6_vocab_prompt.txt")
+    assert f"【回答】\n個別面接法\n{SEP}\n【語彙リストとの照合の結果（メタデータに使う値）】\n個別面接法\n{END}" in log6
+    assert messages(caplog, "VOCAB_CONVERT_OUT_OF_LIST") == []
+    assert messages(caplog, "VOCAB_VALIDATE") == []
+
+    method = {f["name"]: f for f in read_evidence(app_harness)["fields"]}["調査方法"]
+    assert method["derivation"] == "vocab_converted"
+    assert method["note"] == "入力文書の記述を統制語彙「個別面接法」に変換しています。"
+    assert [r["doc_chunk_no"] for r in method["vocab_original"]] == [3]
+    assert method["llm"] == {
+        "prompt": "(LLM未使用 / 統制語彙への変換の結果)", "response": "個別面接法", "usage": None,
+    }
+
+
+def test_vocabulary_conversion_keeps_only_values_in_list(app_harness, caplog):
+    """変換の結果のうち語彙リストにある値だけを、リストの表記（記号・空白）にそろえて使い、リストにない値を除くこと。
+
+    LLM が全角の「；」で区切った場合も、値を分けて照合し、「; 」でつなぐ。
+    """
+    app_harness.llm.vocab_values = {"調査方法": "自記式調査票；自記式調査票:紙；郵送調査"}
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    assert displayed_values(app_harness)["調査方法"] == "自記式調査票; 自記式調査票：紙"
+    assert "調査方法" not in extracted_fields(app_harness)
+    run_id = app_harness.run_dirs()[0].name
+    # INFO のログには LLM の応答（除いた値）を出さず、件数だけを出す
+    assert messages(caplog, "VOCAB_CONVERT_OUT_OF_LIST") == [
+        f"VOCAB_CONVERT_OUT_OF_LIST | run_id={run_id} | field=調査方法 | dropped=1"
+    ]
+    assert messages(caplog, "VOCAB_VALIDATE") == []
+    log6 = read_log(app_harness, "log6_vocab_prompt.txt")
+    assert (
+        f"【回答】\n自記式調査票；自記式調査票:紙；郵送調査\n{SEP}\n"
+        "【語彙リストとの照合の結果（メタデータに使う値）】\n自記式調査票; 自記式調査票：紙\n"
+        f"（リストにない値を除外：郵送調査）\n{END}"
+    ) in log6
+    method = {f["name"]: f for f in read_evidence(app_harness)["fields"]}["調査方法"]
+    assert method["derivation"] == "vocab_converted"
+    assert method["note"] == (
+        "入力文書の記述を統制語彙「自記式調査票; 自記式調査票：紙」に変換しています。 "
+        "生成した値のうち、統制語彙のリストにない値（「郵送調査」）を除いています。"
+    )
+
+
+def test_vocabulary_conversion_without_values_in_list_is_not_used(app_harness, caplog):
+    """変換の結果に語彙リストにある値が 1 つもなければ変換できなかったものとし、参照する記述なしで生成すること。"""
+    app_harness.llm.vocab_values = {"調査方法": "面接調査"}
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    assert displayed_values(app_harness)["調査方法"] == "該当なし"
+    extract_prompts = [
+        c["prompt"] for c in app_harness.llm.calls_of("field_extract") if '## 出力形式\n{ "調査方法": "' in c["prompt"]
+    ]
+    assert len(extract_prompts) == 1 and "面接調査" not in extract_prompts[0]
+    assert messages(caplog, "VOCAB_CONVERT | field=調査方法") == []
+    run_id = app_harness.run_dirs()[0].name
+    assert messages(caplog, "VOCAB_CONVERT_OUT_OF_LIST") == [
+        f"VOCAB_CONVERT_OUT_OF_LIST | run_id={run_id} | field=調査方法 | dropped=1"
+    ]
+    log6 = read_log(app_harness, "log6_vocab_prompt.txt")
+    assert (
+        f"【回答】\n面接調査\n{SEP}\n【語彙リストとの照合の結果（メタデータに使う値）】\n"
+        f"（リスト内の値がないため変換しない）\n（リストにない値を除外：面接調査）\n{END}"
+    ) in log6
+    method = {f["name"]: f for f in read_evidence(app_harness)["fields"]}["調査方法"]
+    assert method["derivation"] == "none"
+    assert method["note"] == (
+        "入力文書の記述を統制語彙に変換できませんでした。 "
+        "生成した値のうち、統制語彙のリストにない値（「面接調査」）を除いています。"
+    )
+
+
+def test_generated_vocabulary_values_outside_list_are_removed(app_harness, caplog):
+    """変換できなかった統制語彙の項目を LLM が生成した場合も、語彙リストにある値だけをリストの表記で残すこと。
+
+    何も残らなければ「該当なし」にする。変換の時と生成の時に除いた値は、重複なく根拠情報に記録する。
+    """
+    llm = app_harness.llm
+    llm.vocab_values = {"調査方法": "面接調査"}
+    llm.field_values = {
+        **llm.field_values,
+        "調査方法": "面接調査; 個別面接法",
+        "サンプリング方法": "確率：層別抽出；無作為抽出",
+        "アクセス権": "https://example.org/access",
+    }
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    values = displayed_values(app_harness)
+    assert values["調査方法"] == "個別面接法"
+    assert values["サンプリング方法"] == "確率: 層別抽出"
+    assert values["アクセス権"] == "該当なし"
+    assert values["データタイプ"] == "該当なし"
+    run_id = app_harness.run_dirs()[0].name
+    assert sorted(messages(caplog, "VOCAB_VALIDATE")) == sorted([
+        f"VOCAB_VALIDATE | run_id={run_id} | field=調査方法 | before=面接調査; 個別面接法 | after=個別面接法",
+        f"VOCAB_VALIDATE | run_id={run_id} | field=サンプリング方法 | before=確率：層別抽出；無作為抽出 | after=確率: 層別抽出",
+        f"VOCAB_VALIDATE | run_id={run_id} | field=アクセス権 | before=https://example.org/access | after=該当なし",
+    ])
+    # 処理ログには、LLM の応答と、照合した後の値の両方を書く
+    log4 = read_log(app_harness, "log4_llm_prompt.txt")
+    assert f'【LLM生レスポンス】\n{{"アクセス権": "https://example.org/access"}}\n{SEP}\n【抽出結果】\n該当なし\n' in log4
+
+    fields = {f["name"]: f for f in read_evidence(app_harness)["fields"]}
+    assert fields["調査方法"]["derivation"] == "no_reference"
+    assert fields["調査方法"]["note"] == (
+        "入力文書の記述を統制語彙に変換できませんでした。 値は LLM が外部レコードの例示等から推定した可能性があります。 "
+        "生成した値のうち、統制語彙のリストにない値（「面接調査」）を除いています。"
+    )
+    assert fields["サンプリング方法"]["derivation"] == "no_reference"
+    assert fields["サンプリング方法"]["note"].endswith("統制語彙のリストにない値（「無作為抽出」）を除いています。")
+    assert fields["アクセス権"]["derivation"] == "none"
+    assert fields["アクセス権"]["note"] == (
+        "この項目に該当すると判定された記述が入力文書中にありませんでした。 "
+        "生成した値のうち、統制語彙のリストにない値（「https://example.org/access」）を除いています。"
+    )
+
+
+def test_topic_merged_with_external_values_is_checked_against_list(app_harness, caplog):
+    """トピックは、変換の結果と外部データの値を統合した後に語彙リストと照合し、リストにない外部の値を除くこと。"""
+    llm = app_harness.llm
+    llm.ANNOTATE_RULES = llm.ANNOTATE_RULES + [("全国の成人", "トピック", 3)]
+    llm.vocab_values = {**llm.vocab_values, "トピック": "人口"}
+    app_harness.write_preload("RUDA", [
+        preload_record("RUDA:0001", "社会意識調査2020", "社会意識調査2020 全国の成人", {
+            "タイトル": "社会意識調査2020", "トピック": "社会行動と社会的態度; 架空トピック; 人口",
+        }),
+    ])
+    use_external_data(app_harness, ["RUDA"])
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    assert displayed_values(app_harness)["トピック"] == "人口; 社会行動と社会的態度"
+    assert "トピック" not in extracted_fields(app_harness)
+    run_id = app_harness.run_dirs()[0].name
+    assert messages(caplog, "VOCAB_VALIDATE") == [
+        f"VOCAB_VALIDATE | run_id={run_id} | field=トピック | before=人口; 社会行動と社会的態度; 架空トピック"
+        " | after=人口; 社会行動と社会的態度"
+    ]
+    topic = {f["name"]: f for f in read_evidence(app_harness)["fields"]}["トピック"]
+    assert topic["derivation"] == "merged"
+    assert topic["merge"] == {"llm_value": "人口", "external_values": ["社会行動と社会的態度", "架空トピック", "人口"]}
+    assert topic["note"].endswith("生成した値のうち、統制語彙のリストにない値（「架空トピック」）を除いています。")
 
 
 def test_document_text_is_not_written_to_info_logs(app_harness, monkeypatch, caplog):
@@ -437,6 +638,35 @@ def test_survey_name_is_extracted_by_llm_and_used_for_jdcat_search(app_harness, 
         "抽出結果:\n  - 社会意識調査\n  - 社会意識調査2020\n"
     ) in log8
     assert "【LLMプロンプト】\n以下のテキストから調査名を取得してください。" in log8
+    assert "調査名として扱わなかった文:" not in log8
+
+
+def test_survey_name_sentence_in_llm_response_is_not_used_as_keyword(app_harness, monkeypatch, caplog):
+    """LLM の応答に文（行末が「。」）があれば、文の中の「」の部分だけを調査名として検索語に加え、文は検索語にしないこと。
+
+    文は処理ログ（log8）に「調査名として扱わなかった文」として記録し、INFO 以上のログには出さない。
+    """
+    sentence = "調査名は「社会意識調査」です。"
+    keywords = stub_jdcat(monkeypatch, {})
+    app_harness.llm.survey_name = f"{sentence}\n社会意識調査2020"
+    use_external_data(app_harness, ["JDCAT"])
+    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG, logger=LLMProcessor.__module__)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    # 調査名の 2 件目はタイトルと同じため、検索語には加えない
+    assert keywords == ["社会意識調査2020", "社会意識調査"]
+    assert messages(caplog, "SURVEY_NAME_SENTENCE |") == [
+        "SURVEY_NAME_SENTENCE | file=report.pdf | sentences=1 | extracted=1",
+    ]
+    assert not any(sentence in r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+    assert any(sentence in r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG)
+    log8 = read_log(app_harness, "log8_survey_name.txt")
+    assert (
+        "抽出件数: 2\n抽出結果:\n  - 社会意識調査\n  - 社会意識調査2020\n"
+        f"調査名として扱わなかった文:\n  - {sentence}\n" + "-" * 40 + "\n"
+    ) in log8
 
 
 def test_survey_name_with_label_is_extracted_without_llm(app_harness, caplog):
@@ -563,15 +793,16 @@ def test_bm25_candidates_without_id_or_title_are_skipped(app_harness, caplog):
 def test_external_records_are_normalized_and_merged(app_harness, monkeypatch):
     """選んだ外部レコードの値を整え、関連情報を作り、URI・トピックを LLM の生成値と重複なく統合すること。
 
-    - 対象時期・調査日の「A; B」は「A/B」にし、空の値は除く
+    - 複数の値は半角の「;」と全角の「；」のどちらで区切られていても分ける
+    - 対象時期・調査日の「A; B」「A；B」は「A/B」にし、空の値は除く
     - 関連情報はタイトルと URI の組（タイトルのないレコードは使わない）
     - 再ランキングで同じ候補が重複して選ばれても 1 回だけ使う
     """
     app_harness.write_preload("RUDA", [
         preload_record("RUDA:0001", "社会意識調査2020", "社会意識調査2020 全国の成人", {
             "タイトル": "社会意識調査2020",
-            "URI": "https://example.org/a; ; https://example.org/a; https://example.org/b",
-            "トピック": "社会行動と社会的態度; ; 社会行動と社会的態度",
+            "URI": "https://example.org/a； ; https://example.org/a；https://example.org/b",
+            "トピック": "社会行動と社会的態度; ；社会行動と社会的態度",
             "調査日": "2020-01-10; 2020-02-20",
             "対象時期": "",
         }),
@@ -579,7 +810,7 @@ def test_external_records_are_normalized_and_merged(app_harness, monkeypatch):
             "URI": "https://example.org/c",
         }),
         preload_record("RUDA:0003", "社会意識調査2015", "社会意識調査2015 前回調査", {
-            "タイトル": "社会意識調査2015", "トピック": "人口",
+            "タイトル": "社会意識調査2015", "トピック": "人口", "対象時期": "2015-01-05；2015-02-28",
         }),
     ])
 
@@ -595,7 +826,7 @@ def test_external_records_are_normalized_and_merged(app_harness, monkeypatch):
     stub_rerank(monkeypatch, choose)
     # LLM の生成値の空の要素・重複も除く
     state = override_field_values(
-        monkeypatch, {"URI": "https://example.org/b; ; https://example.org/x; https://example.org/b"},
+        monkeypatch, {"URI": "https://example.org/b； ; https://example.org/x；https://example.org/b"},
     )
     use_external_data(app_harness, ["RUDA"])
     app_harness.generate()
@@ -611,6 +842,11 @@ def test_external_records_are_normalized_and_merged(app_harness, monkeypatch):
     extract_prompts = [c["prompt"] for c in app_harness.llm.calls_of("field_extract")]
     assert any("調査日: 2020-01-10/2020-02-20" in p for p in extract_prompts)
     assert not any("2020-01-10; 2020-02-20" in p for p in extract_prompts)
+    assert any("対象時期: 2015-01-05/2015-02-28" in p for p in extract_prompts)
+    assert not any("2015-01-05；2015-02-28" in p for p in extract_prompts)
+    # 根拠情報では、統合した外部の値を全角の「；」で区切って持つレコードも、その値の出典として示す
+    uri_evidence = next(f for f in read_evidence(app_harness)["fields"] if f["name"] == "URI")
+    assert [e["record_id"] for e in uri_evidence["external"]] == ["RUDA:0001", "RUDA:0002"]
     # Phase 2 には、選んだ順の外部レコードを渡す
     assert [r["record_id"] for r in state.external_records[0]] == ["RUDA:0001", "RUDA:0002", "RUDA:0003"]
 
@@ -713,6 +949,74 @@ def test_other_titles_without_title_are_kept(app_harness, monkeypatch, caplog):
     assert displayed_values(app_harness)["その他のタイトル"] == "社会意識調査（別名）"
     assert messages(caplog, "OTHER_TITLE_DEDUP") == []
     assert "metadata_report.csv" in [p.name for p in app_harness.run_dirs()[0].iterdir()]
+
+
+def test_other_titles_separated_by_fullwidth_semicolon_are_split(app_harness, monkeypatch, caplog):
+    """「その他のタイトル」が全角の「；」で区切られていても、値ごとに分けて使うこと。
+
+    - 外部データ（JDCAT）の検索語にする
+    - Phase 2 に調査名として渡す
+    - 「タイトル」と同じ値を除いた結果は「; 」で区切る
+    """
+    selected = {"id": "jdcat-0010", "title": "架空調査A",
+                "fields": {"タイトル": "架空調査A", "URI": "https://example.org/jdcat/0010"}}
+    keywords = stub_jdcat(monkeypatch, {"架空調査A": [selected]})
+    state = override_field_values(monkeypatch, {"その他のタイトル": "社会意識調査2020；架空調査A；架空調査B"})
+    use_external_data(app_harness, ["JDCAT"])
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    # タイトルと同じ値は 1 回だけ検索する。その後に、論文から抽出した調査名が続く
+    assert keywords[:3] == ["社会意識調査2020", "架空調査A", "架空調査B"]
+    assert not any("；" in keyword for keyword in keywords)
+    values = displayed_values(app_harness)
+    assert values["関連情報"] == "架空調査A (https://example.org/jdcat/0010)"
+    assert set(state.survey_names) == {"社会意識調査2020\n架空調査A\n架空調査B"}
+    assert values["その他のタイトル"] == "架空調査A; 架空調査B"
+    assert messages(caplog, "OTHER_TITLE_DEDUP") == ["OTHER_TITLE_DEDUP | removed duplicates of title=社会意識調査2020"]
+
+
+def test_value_separators_are_unified(app_harness, monkeypatch, caplog):
+    """生成結果の複数の値の区切りを「; 」にそろえ、画面・処理ログ・ダウンロード用ファイル・根拠情報に同じ値を使うこと。
+
+    - 全角の「；」や、前後に空白のない「;」で区切った値は「; 」で区切り直す
+    - 区切りと空白だけの値は「該当なし」にする
+    - もともと「; 」で区切ってある値は変えず、ログにも出さない
+    """
+    override_field_values(monkeypatch, {
+        "対象地域": "東京都；大阪府",
+        "母集団": "全国の成人; 全国の高齢者",
+        "時間的設計": " ; ；",
+        "回収率": "65.2%;70.1%",
+    })
+    caplog.set_level(logging.INFO)
+    app_harness.generate()
+
+    assert_completed(app_harness)
+    expected = {
+        "対象地域": "東京都; 大阪府",
+        "母集団": "全国の成人; 全国の高齢者",
+        "時間的設計": "該当なし",
+        "回収率": "65.2%; 70.1%",
+    }
+    values = displayed_values(app_harness)
+    assert {name: values[name] for name in expected} == expected
+    run_dir = app_harness.run_dirs()[-1]
+    # 項目の順（No の順）に記録する
+    assert messages(caplog, "VALUE_SEPARATOR_NORMALIZED") == [
+        f"VALUE_SEPARATOR_NORMALIZED | run_id={run_dir.name} | fields=対象地域,時間的設計,回収率",
+    ]
+
+    log4 = read_log(app_harness, "log4_llm_prompt.txt")
+    for name, value in expected.items():
+        section = log4.split(f"【項目: {name}】", 1)[1].split("【項目: ", 1)[0]
+        assert f"【抽出結果】\n{value}\n" in section
+    with (run_dir / "metadata_report.csv").open(encoding="utf-8-sig", newline="") as f:
+        csv_values = {row["項目名"]: row["生成結果"] for row in csv.DictReader(f)}
+    assert {name: csv_values[name] for name in expected} == expected
+    evidence_values = {f["name"]: f["value"] for f in read_evidence(app_harness)["fields"]}
+    assert {name: evidence_values[name] for name in expected} == expected
 
 
 # ── 処理ログ・ダウンロード用ファイル ──────────────────────────────────────────────

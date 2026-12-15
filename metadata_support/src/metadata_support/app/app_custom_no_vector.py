@@ -46,18 +46,9 @@ from metadata_support.app.custom.config import (
     build_run_log_store,
 )
 from metadata_support.app.custom.bm25_preload import BM25PreloadStore
-from metadata_support.app.custom.external_repositories import (
-    JDCAT_KEY,
-    survey_name_repository_keys,
-)
-from metadata_support.app.custom.oai_preload import (
-    PRELOAD_REPOS as OAI_PRELOAD_REPOS,
-    preload_dir,
-)
-from metadata_support.app.custom.preload_notice import (
-    build_preload_notice,
-    judge_preload_availability,
-)
+from metadata_support.app.custom.external_repositories import JDCAT_KEY, survey_name_repository_keys
+from metadata_support.app.custom.oai_preload import PRELOAD_REPOS as OAI_PRELOAD_REPOS, preload_dir
+from metadata_support.app.custom.preload_notice import build_preload_notice, judge_preload_availability
 from metadata_support.app.custom.text_extractor import PDFTextExtractor
 from metadata_support.app.custom.chunk_pipeline import ChunkPipeline
 from metadata_support.app.custom.output import OutputWriter, output_base_name
@@ -72,6 +63,7 @@ from metadata_support.app.custom.evidence import (
 )
 from metadata_support.app.custom.run_log import RunRecorder
 from metadata_support.app.custom.user_identity import resolve_user_id
+from metadata_support.app.custom.value_utils import join_values, match_vocab, split_values
 from metadata_support.wrappers.literature.jdcat_search import (
     hits_to_ddi_records,
     search_jdcat_all_pages,
@@ -91,8 +83,7 @@ SURVEY_NAME_REPOS = survey_name_repository_keys(OAI_REPOSITORIES)
 # （初期の設定では「JGSSDDS/RUDA/CSRDA」と「JDCAT + JGSSDDS/RUDA/CSRDA」）
 PRELOAD_REPOS_LABEL = "/".join(OAI_PRELOAD_REPOS)
 RERANK_REPOS_LABEL = " + ".join(
-    ([JDCAT_KEY] if JDCAT_KEY in OAI_REPOSITORIES else [])
-    + ([PRELOAD_REPOS_LABEL] if OAI_PRELOAD_REPOS else [])
+    ([JDCAT_KEY] if JDCAT_KEY in OAI_REPOSITORIES else []) + ([PRELOAD_REPOS_LABEL] if OAI_PRELOAD_REPOS else [])
 )
 
 # 用途ラベル → ログ表示用ラベル
@@ -104,7 +95,6 @@ PURPOSE_LABELS = {
     "field_extract": "項目抽出",
     "unknown": "その他",
 }
-
 
 def _format_usage(usage: dict | None) -> str:
     """LLM 呼び出し1回分の usage を 1行の文字列にする (ログ表記用)。"""
@@ -125,10 +115,17 @@ def _format_usage(usage: dict | None) -> str:
         f"model={usage.get('model_id', '-')}"
     )
 
+def _match_vocab_values(value, vocab_list) -> tuple[list[str], list[str]]:
+    """「;」区切りの値を統制語彙のリストと照合する。
 
-def _build_llm_processor(
-    model_config: dict, tracker: TokenUsageTracker
-) -> LLMProcessor:
+    戻り値は (リストにある値〈リストの表記にそろえたもの〉, リストにない値)。どちらも重複を除き、値の順序のまま返す。
+    「該当なし」は値がないことを表すため、リストにない値に数えない。
+    """
+    dropped = [part for part in split_values(value) if part != "該当なし" and not match_vocab(part, vocab_list)]
+    return match_vocab(value, vocab_list), list(dict.fromkeys(dropped))
+
+
+def _build_llm_processor(model_config: dict, tracker: TokenUsageTracker) -> LLMProcessor:
     """1 回の生成で使う LLMProcessor を組み立てる。
 
     使うモデルにはすべて同じ tracker を渡し、この生成で使ったトークン数だけを集計する。
@@ -136,16 +133,12 @@ def _build_llm_processor(
     """
     processor = LLMProcessor(
         chunk_model=_BedrockModel(
-            CHUNK_MODEL["model_id"],
-            CHUNK_MODEL["region"],
-            tracker=tracker,
-            params=CHUNK_MODEL.get("params"),
+            CHUNK_MODEL["model_id"], CHUNK_MODEL["region"],
+            tracker=tracker, params=CHUNK_MODEL.get("params"),
         ),
         vocab_model=_BedrockModel(
-            VOCAB_MODEL["model_id"],
-            VOCAB_MODEL["region"],
-            tracker=tracker,
-            params=VOCAB_MODEL.get("params"),
+            VOCAB_MODEL["model_id"], VOCAB_MODEL["region"],
+            tracker=tracker, params=VOCAB_MODEL.get("params"),
         ),
         verbatim_fields=VERBATIM_FIELDS,
     )
@@ -157,14 +150,12 @@ def _build_llm_processor(
     )
     return processor
 
-
 # =========================
 # 事前取得したレコード（config/external_repositories.toml で method = "oai_pmh" のリポジトリ。
 # 初期の設定では JGSSDDS/RUDA/CSRDA）を読み込み、BM25インデックスを構築
 # 取得はアプリの起動前に oai_preload で行う（最初に画面を開いた利用者が、全件の取得を待たされないようにするため）
 # =========================
 OAI_PRELOAD_DB_PATH = preload_dir(OAI_DB_BASE_PATH)
-
 
 @st.cache_resource(show_spinner="外部リポジトリのデータを読み込み中...")
 def _load_oai_repos():
@@ -180,13 +171,11 @@ def _load_oai_repos():
         else:
             logger.warning(
                 "OAI_PRELOAD_MISSING | repo=%s | path=%s | 事前取得したデータがないため、検索の対象にしない",
-                repo_name,
-                OAI_PRELOAD_DB_PATH,
+                repo_name, OAI_PRELOAD_DB_PATH,
             )
     logger.info("OAI_PRELOAD_TOTAL | records=%d", len(store))
     store.build_index()
     return store
-
 
 oai_preloaded_store = _load_oai_repos()
 
@@ -204,7 +193,6 @@ def _load_oai_preload_availability():
     )
     return availability
 
-
 oai_preload_availability = _load_oai_preload_availability()
 
 # =========================
@@ -213,8 +201,7 @@ oai_preload_availability = _load_oai_preload_availability()
 
 st.set_page_config(page_title="Metadata Generator", layout="wide")
 
-st.markdown(
-    """
+st.markdown("""
 <style>
     .main-title { background: #ffffff; color: #333333; padding: 15px 25px; border-radius: 8px; border: 1px solid #e0e0e0; margin-bottom: 20px; font-size: 24px; font-weight: bold; }
     .field-label { font-weight: bold; color: #333333; font-size: 15px; margin-top: 12px; margin-bottom: 2px; }
@@ -236,20 +223,15 @@ st.markdown(
     div[data-testid="stDownloadButton"] { height: 100%; flex: 1 1 auto; }
     div[data-testid="stDownloadButton"] > button { height: 100%; }
 </style>
-""",
-    unsafe_allow_html=True,
-)
+""", unsafe_allow_html=True)
 
-st.markdown(
-    '<div class="main-title">社会科学メタデータ生成</div>', unsafe_allow_html=True
-)
+st.markdown('<div class="main-title">社会科学メタデータ生成</div>', unsafe_allow_html=True)
 
 # st.file_uploader に Streamlit が出す英語表記（案内文・ボタン・サイズ超過エラー）を CSS で日本語に置き換える。
 # 元の文字を font-size: 0 で隠し、::after で日本語を表示する。Streamlit 内部の DOM 構造（1.55.0 で確認）に
 # 依存するため、Streamlit の更新時は表示を確認すること。
 # エラー欄はサイズ超過のほかアップロード失敗時にも使われるため、どちらにも当てはまる文言にしている。
-st.markdown(
-    f"""
+st.markdown(f"""
 <style>
     [data-testid="stFileUploaderDropzoneInstructions"] > div > span {{ font-size: 0; }}
     [data-testid="stFileUploaderDropzoneInstructions"] > div > span:first-child::after {{ content: "ここにファイルをドラッグ＆ドロップ"; font-size: 1rem; }}
@@ -259,9 +241,7 @@ st.markdown(
     [data-testid="stFileUploaderFileErrorMessage"] {{ font-size: 0; }}
     [data-testid="stFileUploaderFileErrorMessage"]::after {{ content: "アップロードできません。ファイルサイズの上限は{MAX_TOTAL_UPLOAD_MB}MBです。"; font-size: 0.875rem; }}
 </style>
-""",
-    unsafe_allow_html=True,
-)
+""", unsafe_allow_html=True)
 
 # type=["pdf"] を指定すると PDF 以外のファイルはフロントエンドで除外されて uploaded_files に
 # 含まれず、PDF と混在させてもボタンが押せてしまう。形式チェックは UploadValidator で行う。
@@ -302,7 +282,6 @@ with st.sidebar:
         preload_notice = build_preload_notice(oai_preload_availability, selected_repos)
         if preload_notice:
             st.warning(preload_notice)
-
 
 # =========================
 # メイン処理
@@ -379,9 +358,7 @@ if uploaded_files:
                 on_click=_request_run,
                 key="run_button",
             )
-            st.error(
-                "生成記録・処理ログの出力先フォルダを作成できないため、生成を中止しました。"
-            )
+            st.error("生成記録・処理ログの出力先フォルダを作成できないため、生成を中止しました。")
         else:
             # 生成した利用者（Cognito のユーザー ID）。ALB が付けるヘッダーの署名を検証して取り出す。
             # ローカル実行などでヘッダーがない場合や、検証できない場合は None
@@ -392,18 +369,14 @@ if uploaded_files:
             user_id = resolve_user_id(request_headers)
             logger.info(
                 "RUN_START | run_id=%s | user_id=%s | files=%s",
-                recorder.run_id,
-                user_id,
-                ", ".join(f.name for f in uploaded_files),
+                recorder.run_id, user_id, ", ".join(f.name for f in uploaded_files),
             )
 
     if is_running:
         status_placeholder = st.empty()
 
         def _show_processing():
-            status_placeholder.markdown(
-                '<div class="status-processing">処理中</div>', unsafe_allow_html=True
-            )
+            status_placeholder.markdown('<div class="status-processing">処理中</div>', unsafe_allow_html=True)
 
         _show_processing()
 
@@ -427,8 +400,7 @@ if uploaded_files:
                 # （続けても、34 項目すべてを空のテキストから生成することになり、料金だけがかかるため）
                 logger.warning(
                     "RUN_ABORTED | run_id=%s | reason=no_text | files=%s",
-                    recorder.run_id,
-                    ", ".join(unreadable_files),
+                    recorder.run_id, ", ".join(unreadable_files),
                 )
                 status_placeholder.empty()
                 button_placeholder.button(
@@ -445,9 +417,7 @@ if uploaded_files:
                 st.stop()
             if unreadable_files:
                 logger.warning(
-                    "TEXT_NOT_EXTRACTED | run_id=%s | files=%s",
-                    recorder.run_id,
-                    ", ".join(unreadable_files),
+                    "TEXT_NOT_EXTRACTED | run_id=%s | files=%s", recorder.run_id, ", ".join(unreadable_files),
                 )
                 st.warning(
                     "次のファイルからは文字を読み取れなかったため、生成には使いません："
@@ -470,9 +440,7 @@ if uploaded_files:
             ).run()
             split_text_logs = _pipeline_result["split_text_logs"]
             file_ordered_chunks = _pipeline_result["file_ordered_chunks"]
-            file_chunk_pages = _pipeline_result[
-                "file_chunk_pages"
-            ]  # 根拠情報のページ番号
+            file_chunk_pages = _pipeline_result["file_chunk_pages"]  # 根拠情報のページ番号
             NUM_SPLITS = _pipeline_result["num_splits"]
             total_chunks = _pipeline_result["total_chunks"]
             all_chunks = _pipeline_result["all_chunks"]
@@ -490,9 +458,7 @@ if uploaded_files:
                 for uploaded_file in sorted(uploaded_files, key=lambda f: f.name):
                     # テキスト抽出で読み込んだ内容を使う。テキスト抽出はアップロードした全ファイルの内容を持ち、
                     # PDF として開けないファイルは、テキスト抽出の時点で例外になって生成を中止している
-                    doc = fitz.open(
-                        stream=all_pdf_bytes[uploaded_file.name], filetype="pdf"
-                    )
+                    doc = fitz.open(stream=all_pdf_bytes[uploaded_file.name], filetype="pdf")
                     raw_text = ""
                     for page in doc:
                         raw_text += page.get_text()
@@ -510,35 +476,15 @@ if uploaded_files:
                     survey_names = list(survey_name_info.get("names", []))
                 except Exception as e:
                     logger.error("SURVEY_NAME_EXTRACT_ERROR | error=%s", e)
-                logger.info(
-                    "SURVEY_NAME | count=%d | names=%s",
-                    len(survey_names),
-                    "; ".join(survey_names)[:200],
-                )
+                logger.info("SURVEY_NAME | count=%d | names=%s",
+                            len(survey_names), "; ".join(survey_names)[:200])
 
             # チャンク分割結果をDataFrameに変換
             # 列を明示する（チャンクが 0 件のときも列のある空の表にし、以降の列の参照で KeyError にしない。
             # 項目付与の呼び出しがすべて失敗した場合などに 0 件になる）
             chunks_df = pd.DataFrame(
-                [
-                    {
-                        "ドキュメント内通番": c.get("doc_chunk_no", 0),
-                        "ソースファイル": c.get("source_file", ""),
-                        "該当項目": c["field"],
-                        "テキスト": c["chunk_text"],
-                        "確信度": c["confidence"],
-                        "種別": "原文",
-                    }
-                    for c in all_chunks
-                ],
-                columns=[
-                    "ドキュメント内通番",
-                    "ソースファイル",
-                    "該当項目",
-                    "テキスト",
-                    "確信度",
-                    "種別",
-                ],
+                [{"ドキュメント内通番": c.get("doc_chunk_no", 0), "ソースファイル": c.get("source_file", ""), "該当項目": c["field"], "テキスト": c["chunk_text"], "確信度": c["confidence"], "種別": "原文"} for c in all_chunks],
+                columns=["ドキュメント内通番", "ソースファイル", "該当項目", "テキスト", "確信度", "種別"],
             )
             # 本文は INFO 以上のログ（検証環境では CloudWatch Logs に送られる）に出さない。全文は log2_chunks.txt に書く
             logger.info("CHUNKS_DF | shape=%s", chunks_df.shape)
@@ -552,25 +498,16 @@ if uploaded_files:
                 lf.write(f"チャンク総数（フィルタ前）: {len(chunks_df)}\n")
                 lf.write("=" * 80 + "\n\n")
                 for i, row in chunks_df.iterrows():
-                    lf.write(
-                        f"--- チャンク {i + 1} (ドキュメント内通番: {int(row['ドキュメント内通番'])}, 該当項目: {row['該当項目']}, 確信度: {row['確信度']:.2f}) ---\n"
-                    )
+                    lf.write(f"--- チャンク {i + 1} (ドキュメント内通番: {int(row['ドキュメント内通番'])}, 該当項目: {row['該当項目']}, 確信度: {row['確信度']:.2f}) ---\n")
                     lf.write(row["テキスト"])
                     lf.write("\n\n")
 
             # 「該当項目なし」と、チャンクから作らない項目（関連情報・関連文献）を除外
             before_count = len(chunks_df)
             chunks_df = chunks_df[
-                ~chunks_df["該当項目"].isin(
-                    ["該当項目なし", *sorted(CHUNK_EXCLUDED_FIELDS)]
-                )
+                ~chunks_df["該当項目"].isin(["該当項目なし", *sorted(CHUNK_EXCLUDED_FIELDS)])
             ].reset_index(drop=True)
-            logger.info(
-                "CHUNK_FILTER | before=%d | after=%d | removed=%d",
-                before_count,
-                len(chunks_df),
-                before_count - len(chunks_df),
-            )
+            logger.info("CHUNK_FILTER | before=%d | after=%d | removed=%d", before_count, len(chunks_df), before_count - len(chunks_df))
 
             _show_processing()
 
@@ -579,15 +516,11 @@ if uploaded_files:
             # =============================
             vocab_rows = []
             vocab_logs = []
-            vocab_final_values = (
-                {}
-            )  # 統制語彙項目はLLMを通さず、この値をそのままメタデータとして出力
-            vocab_source_refs = (
-                {}
-            )  # 根拠情報: {項目名: [ChunkRef]} 統制語彙変換の元にした原文チャンク
-            vocab_targets = chunks_df[
-                chunks_df["該当項目"].isin(CONTROLLED_VOCABULARY.keys())
-            ]
+            # 統制語彙に変換できた項目は、項目の生成（Phase 2）の LLM に渡さず、この値（語彙リストの表記）をそのまま出力する
+            vocab_final_values = {}
+            vocab_source_refs = {}  # 根拠情報: {項目名: [ChunkRef]} 統制語彙変換の元にした原文チャンク
+            vocab_dropped = {}  # 根拠情報: {項目名: [統制語彙のリストにないため除いた値]}
+            vocab_targets = chunks_df[chunks_df["該当項目"].isin(CONTROLLED_VOCABULARY.keys())]
             if not vocab_targets.empty:
                 # 同じ項目の確信度が最大値のチャンクテキストのみをまとめて変換
                 field_combined = {}
@@ -607,9 +540,7 @@ if uploaded_files:
                     else:
                         max_conf = filtered["確信度"].max()
                         selected = filtered[filtered["確信度"] == max_conf]
-                    field_combined[field_name] = "\n---\n".join(
-                        selected["テキスト"].tolist()
-                    )
+                    field_combined[field_name] = "\n---\n".join(selected["テキスト"].tolist())
                     vocab_source_refs[field_name] = chunk_refs_from_df(selected)
                     field_max_confidence[field_name] = filtered["確信度"].max()
 
@@ -617,62 +548,52 @@ if uploaded_files:
                     futures = {}
                     for field_name, combined in field_combined.items():
                         vocab_list = CONTROLLED_VOCABULARY[field_name]
-                        future = executor.submit(
-                            llm_processor.convert_to_vocab,
-                            field_name,
-                            combined,
-                            vocab_list,
-                        )
+                        future = executor.submit(llm_processor.convert_to_vocab, field_name, combined, vocab_list)
                         futures[future] = field_name
 
                     for future in as_completed(futures):
                         field_name = futures[future]
                         result = future.result()
-                        converted = result["converted"]
-                        vocab_logs.append(
-                            {
-                                "field": field_name,
-                                "original": field_combined[field_name],
-                                "prompt": result["prompt"],
-                                "response": result["response"],
-                                "usage": result.get("usage"),
-                            }
-                        )
-                        if converted and converted != "該当なし":
-                            vocab_final_values[field_name] = converted
-                            vocab_rows.append(
-                                {
-                                    "ドキュメント内通番": 0,
-                                    "ソースファイル": "",
-                                    "該当項目": field_name,
-                                    "テキスト": converted,
-                                    "確信度": field_max_confidence[field_name],
-                                    "種別": "変換済み",
-                                }
-                            )
+                        # LLM はリストにない値や、記号・空白の表記が異なる値を返すことがあるため、
+                        # リストにある値だけをリストの表記で使う。1 つも残らなければ変換できなかったものとする
+                        matched, dropped = _match_vocab_values(result["converted"], CONTROLLED_VOCABULARY[field_name])
+                        converted = join_values(matched)
+                        vocab_logs.append({
+                            "field": field_name,
+                            "original": field_combined[field_name],
+                            "prompt": result["prompt"],
+                            "response": result["response"],
+                            "usage": result.get("usage"),
+                            "matched": converted,
+                            "dropped": dropped,
+                        })
+                        if dropped:
+                            vocab_dropped[field_name] = dropped
                             logger.info(
-                                "VOCAB_CONVERT | field=%s | original_chars=%d | converted=%s",
-                                field_name,
-                                len(field_combined[field_name]),
-                                converted,
+                                "VOCAB_CONVERT_OUT_OF_LIST | run_id=%s | field=%s | dropped=%d",
+                                recorder.run_id, field_name, len(dropped),
                             )
+                        if matched:
+                            vocab_final_values[field_name] = converted
+                            vocab_rows.append({
+                                "ドキュメント内通番": 0,
+                                "ソースファイル": "",
+                                "該当項目": field_name,
+                                "テキスト": converted,
+                                "確信度": field_max_confidence[field_name],
+                                "種別": "変換済み",
+                            })
+                            logger.info("VOCAB_CONVERT | field=%s | original_chars=%d | converted=%s",
+                                        field_name, len(field_combined[field_name]), converted)
 
             if vocab_rows:
                 vocab_df = pd.DataFrame(vocab_rows)
                 chunks_df = pd.concat([chunks_df, vocab_df], ignore_index=True)
-                logger.info(
-                    "VOCAB_CONVERT_DONE | added=%d | total=%d",
-                    len(vocab_rows),
-                    len(chunks_df),
-                )
-                logger.warning(
-                    "ELAPSED | VOCAB_CONVERT | elapsed=%.1fs", time.time() - start_time
-                )
+                logger.info("VOCAB_CONVERT_DONE | added=%d | total=%d", len(vocab_rows), len(chunks_df))
+                logger.warning("ELAPSED | VOCAB_CONVERT | elapsed=%.1fs", time.time() - start_time)
             else:
                 logger.info("VOCAB_CONVERT_DONE | no conversions needed")
-                logger.warning(
-                    "ELAPSED | VOCAB_CONVERT | elapsed=%.1fs", time.time() - start_time
-                )
+                logger.warning("ELAPSED | VOCAB_CONVERT | elapsed=%.1fs", time.time() - start_time)
 
             # =============================
             # チャンクを該当項目ごとにマッピング
@@ -694,21 +615,16 @@ if uploaded_files:
             method_original = chunks_df[
                 (chunks_df["該当項目"] == "調査方法") & (chunks_df["種別"] == "原文")
             ]
-            method_filtered = method_original[
-                method_original["確信度"] >= CONFIDENCE_THRESHOLD
-            ]
+            method_filtered = method_original[method_original["確信度"] >= CONFIDENCE_THRESHOLD]
             if not method_filtered.empty:
                 method_max = method_filtered["確信度"].max()
-                method_filtered = method_filtered[
-                    method_filtered["確信度"] == method_max
-                ]
+                method_filtered = method_filtered[method_filtered["確信度"] == method_max]
             field_chunks_map["調査機器"] = chunk_refs_from_df(method_filtered)
 
             # 調査日と対象時期は両方のチャンクを統合して共通テキストにする
             date_fields = ["調査日", "対象時期"]
             date_chunks = chunks_df[
-                (chunks_df["該当項目"].isin(date_fields))
-                & (chunks_df["種別"] == "原文")
+                (chunks_df["該当項目"].isin(date_fields)) & (chunks_df["種別"] == "原文")
             ]
             date_filtered = date_chunks[date_chunks["確信度"] >= CONFIDENCE_THRESHOLD]
             if not date_filtered.empty:
@@ -718,11 +634,7 @@ if uploaded_files:
             for f in date_fields:
                 field_chunks_map[f] = shared_date_items
 
-            logger.info(
-                "FIELD_CHUNKS_MAP | threshold=%d | strategy=max_confidence | fields=%s",
-                CONFIDENCE_THRESHOLD,
-                {k: len(v) for k, v in field_chunks_map.items()},
-            )
+            logger.info("FIELD_CHUNKS_MAP | threshold=%d | strategy=max_confidence | fields=%s", CONFIDENCE_THRESHOLD, {k: len(v) for k, v in field_chunks_map.items()})
 
             # =============================
             # 該当項目マッチング → field_chunk_texts 構築
@@ -736,17 +648,13 @@ if uploaded_files:
                 for offset in range(2, 0, -1):
                     prev_no = doc_chunk_no - offset
                     if 1 <= prev_no < len(ordered):
-                        prev_ctx.append(
-                            f"[前方文脈 チャンク{prev_no}]\n{ordered[prev_no]}"
-                        )
+                        prev_ctx.append(f"[前方文脈 チャンク{prev_no}]\n{ordered[prev_no]}")
                 # 後方文脈（同一ファイル内、最大2チャンク）
                 next_ctx = []
                 for offset in range(1, 3):
                     next_no = doc_chunk_no + offset
                     if 1 <= next_no < len(ordered):
-                        next_ctx.append(
-                            f"[後方文脈 チャンク{next_no}]\n{ordered[next_no]}"
-                        )
+                        next_ctx.append(f"[後方文脈 チャンク{next_no}]\n{ordered[next_no]}")
                 if prev_ctx or next_ctx:
                     parts.append("＜前後の文脈＞")
                     parts.extend(prev_ctx)
@@ -754,9 +662,7 @@ if uploaded_files:
                 return "\n".join(parts)
 
             field_chunk_texts = {}
-            field_used_refs = (
-                {}
-            )  # 根拠情報: {項目名: [ChunkRef]} 項目抽出に渡したチャンク
+            field_used_refs = {}  # 根拠情報: {項目名: [ChunkRef]} 項目抽出に渡したチャンク
             for field in METADATA_FIELDS:
                 field_name = field["name"]
                 matched_items = field_chunks_map.get(field_name, [])
@@ -776,22 +682,14 @@ if uploaded_files:
                     texts_with_ctx = []
                     for chunk_text, doc_no, src_file, *_ in matched_items:
                         if doc_no > 0 and src_file:
-                            texts_with_ctx.append(
-                                _build_chunk_with_context(chunk_text, doc_no, src_file)
-                            )
+                            texts_with_ctx.append(_build_chunk_with_context(chunk_text, doc_no, src_file))
                         else:
                             texts_with_ctx.append(chunk_text)
                     field_chunk_texts[field_name] = "\n\n---\n\n".join(texts_with_ctx)
-                    logger.info(
-                        "FIELD_MATCH | field=%s | chunks=%d",
-                        field_name,
-                        len(matched_items),
-                    )
+                    logger.info("FIELD_MATCH | field=%s | chunks=%d", field_name, len(matched_items))
                 else:
                     field_chunk_texts[field_name] = ""
-                    logger.info(
-                        "FIELD_MATCH | field=%s | chunks=0 (no match)", field_name
-                    )
+                    logger.info("FIELD_MATCH | field=%s | chunks=0 (no match)", field_name)
 
             metadata_obj = {}
             all_field_prompts = {}
@@ -815,11 +713,7 @@ if uploaded_files:
                             + "・".join(f"「{kw}」" for kw in keywords)
                             + "）が含まれないため、入力文書からの生成をスキップしました。"
                         )
-                        logger.info(
-                            "FIELD_SKIP_NO_KEYWORD | field=%s | keywords=%s",
-                            fname,
-                            keywords,
-                        )
+                        logger.info("FIELD_SKIP_NO_KEYWORD | field=%s | keywords=%s", fname, keywords)
 
             field_desc_map = {f["name"]: f["desc"] for f in METADATA_FIELDS}
 
@@ -842,9 +736,7 @@ if uploaded_files:
                     for fname in PHASE1_FIELDS
                 }
                 for future in as_completed(phase1_futures):
-                    field_name, value, prompt_text, raw_response, usage = (
-                        future.result()
-                    )
+                    field_name, value, prompt_text, raw_response, usage = future.result()
                     metadata_obj[field_name] = value
                     all_field_prompts[field_name] = prompt_text
                     all_field_responses[field_name] = raw_response
@@ -860,17 +752,15 @@ if uploaded_files:
             preload_bm25_search_log = []
             external_records = []  # 項目別フィルタ用の構造化レコード
 
-            # 外部データの対象時期・調査日は "A; B" 形式を "A/B" 形式に変換
+            # 外部データの対象時期・調査日は "A; B" 形式（全角の「；」も含む）を "A/B" 形式に変換
             DATE_RANGE_FIELDS = {"対象時期", "調査日"}
-
             def _normalize_external_fields(fields):
                 normalized = {}
                 for k, v in (fields or {}).items():
                     if not v:
                         continue
-                    if k in DATE_RANGE_FIELDS and isinstance(v, str) and ";" in v:
-                        parts = [p.strip() for p in v.split(";") if p.strip()]
-                        normalized[k] = "/".join(parts) if parts else v
+                    if k in DATE_RANGE_FIELDS and isinstance(v, str):
+                        normalized[k] = "/".join(split_values(v)) or v
                     else:
                         normalized[k] = v
                 return normalized
@@ -886,18 +776,15 @@ if uploaded_files:
                         value = str(metadata_obj.get(field, "")).strip()
                         if not value or value == "該当なし":
                             continue
-                        for k in value.split(";"):
-                            k = k.strip()
-                            if k and k not in seen_kw:
+                        for k in split_values(value):
+                            if k not in seen_kw:
                                 seen_kw.add(k)
                                 keyword_strings.append(k)
                     for sname in survey_names:
                         if sname and sname not in seen_kw:
                             seen_kw.add(sname)
                             keyword_strings.append(sname)
-                            logger.info(
-                                "KEYWORD_FROM_SURVEY_NAME | name=%s", sname[:100]
-                            )
+                            logger.info("KEYWORD_FROM_SURVEY_NAME | name=%s", sname[:100])
 
                     # 候補プール: JDCAT + BM25 の検索結果を統合（idベースで重複除去）
                     # 各要素: {"source", "id", "title", "rec", "origin"("JDCAT"/"BM25"), 任意で "bm25_score"}
@@ -908,47 +795,27 @@ if uploaded_files:
                     if "JDCAT" in selected_repos and keyword_strings:
                         for kw in keyword_strings:
                             hits = search_jdcat_all_pages(kw, size=JDCAT_SEARCH_SIZE)
-                            records = (
-                                hits_to_ddi_records(hits, source_survey=kw)
-                                if hits
-                                else []
-                            )
-                            jdcat_keyword_search_log.append(
-                                {
-                                    "keyword": kw,
-                                    "hits": [
-                                        {
-                                            "id": r.get("id", ""),
-                                            "title": r.get("title", ""),
-                                        }
-                                        for r in records
-                                    ],
-                                }
-                            )
+                            records = hits_to_ddi_records(hits, source_survey=kw) if hits else []
+                            jdcat_keyword_search_log.append({
+                                "keyword": kw,
+                                "hits": [{"id": r.get("id", ""), "title": r.get("title", "")} for r in records],
+                            })
                             for rec in records:
                                 rid = rec.get("id", "")
                                 if not rid or rid in pool_ids or not rec.get("title"):
                                     continue
                                 pool_ids.add(rid)
-                                candidate_pool.append(
-                                    {
-                                        "source": "JDCAT",
-                                        "origin": "JDCAT",
-                                        "id": rid,
-                                        "title": rec.get("title", ""),
-                                        "rec": rec,
-                                    }
-                                )
-                            logger.info(
-                                "JDCAT_KEYWORD_HITS | kw=%s | hits=%d",
-                                kw[:60],
-                                len(records),
-                            )
+                                candidate_pool.append({
+                                    "source": "JDCAT",
+                                    "origin": "JDCAT",
+                                    "id": rid,
+                                    "title": rec.get("title", ""),
+                                    "rec": rec,
+                                })
+                            logger.info("JDCAT_KEYWORD_HITS | kw=%s | hits=%d", kw[:60], len(records))
 
                     # ───── 事前取得したリポジトリ（初期の設定では JGSSDDS/RUDA/CSRDA）: BM25 検索（常に実行） ─────
-                    preload_repos = [
-                        r for r in selected_repos if r in OAI_PRELOAD_REPOS
-                    ]
+                    preload_repos = [r for r in selected_repos if r in OAI_PRELOAD_REPOS]
                     BM25_TOP_K_PER_QUERY = 3
                     if preload_repos:
                         preload_query_strings = list(keyword_strings)
@@ -958,50 +825,37 @@ if uploaded_files:
                         per_query_log = []
                         for q in preload_query_strings:
                             results = oai_preloaded_store.search(
-                                q,
-                                repos=preload_repos,
-                                limit=BM25_TOP_K_PER_QUERY,
+                                q, repos=preload_repos, limit=BM25_TOP_K_PER_QUERY,
                             )
-                            per_query_log.append(
-                                {
-                                    "query": q,
-                                    "hits": [
-                                        {
-                                            "id": rec.get("id", ""),
-                                            "title": rec.get("title", ""),
-                                            "score": float(score),
-                                            "source": rec.get("source_repository", ""),
-                                        }
-                                        for rec, score in results
-                                    ],
-                                }
-                            )
+                            per_query_log.append({
+                                "query": q,
+                                "hits": [
+                                    {"id": rec.get("id", ""), "title": rec.get("title", ""),
+                                     "score": float(score), "source": rec.get("source_repository", "")}
+                                    for rec, score in results
+                                ],
+                            })
                             for rec, score in results:
                                 rid = rec.get("id", "")
                                 if not rid or rid in pool_ids or not rec.get("title"):
                                     continue
                                 pool_ids.add(rid)
-                                candidate_pool.append(
-                                    {
-                                        "source": rec.get("source_repository", "BM25"),
-                                        "origin": "BM25",
-                                        "id": rid,
-                                        "title": rec.get("title", ""),
-                                        "rec": rec,
-                                        "bm25_score": float(score),
-                                    }
-                                )
+                                candidate_pool.append({
+                                    "source": rec.get("source_repository", "BM25"),
+                                    "origin": "BM25",
+                                    "id": rid,
+                                    "title": rec.get("title", ""),
+                                    "rec": rec,
+                                    "bm25_score": float(score),
+                                })
                             logger.info(
                                 "OAI_PMH_BM25_SEARCH | query=%s | hits=%d",
-                                q[:80],
-                                len(results),
+                                q[:80], len(results),
                             )
-                        preload_bm25_search_log.append(
-                            {
-                                "queries": preload_query_strings,
-                                "per_query_hits": per_query_log,
-                            }
-                        )
+                        preload_bm25_search_log.append({
+                            "queries": preload_query_strings,
+                            "per_query_hits": per_query_log,
+                        })
 
                     # ───── 統合 LLM 再ランキング（JDCAT + BM25 候補プールから上位 N 件） ─────
                     EXTERNAL_TOP_N = 1
@@ -1030,49 +884,37 @@ if uploaded_files:
                             source = cand["source"]
                             rec_title = cand["title"]
                             reason = sel.get("reason", "")
-                            top_hits.append(
-                                {
-                                    "id": rid,
-                                    "title": rec_title,
-                                    "source": source,
-                                    "origin": cand["origin"],
-                                    "rank": rank,
-                                    "reason": reason,
-                                }
-                            )
-                            rec_fields = _normalize_external_fields(
-                                rec.get("fields") or {}
-                            )
-                            external_records.append(
-                                {
-                                    "source": source,
-                                    "record_id": rid,
-                                    "title": rec_title,
-                                    "label": f"タイトル: {rec_title[:80]}",
-                                    # 参照した外部データの URL（OAI-PMH の GetRecord）と、レコードの URI（DOI など。あれば）
-                                    "url": oai_getrecord_url(source, rid),
-                                    "uri": str(rec_fields.get("URI") or ""),
-                                    "fields": rec_fields,
-                                }
-                            )
+                            top_hits.append({
+                                "id": rid,
+                                "title": rec_title,
+                                "source": source,
+                                "origin": cand["origin"],
+                                "rank": rank,
+                                "reason": reason,
+                            })
+                            rec_fields = _normalize_external_fields(rec.get("fields") or {})
+                            external_records.append({
+                                "source": source,
+                                "record_id": rid,
+                                "title": rec_title,
+                                "label": f"タイトル: {rec_title[:80]}",
+                                # 参照した外部データの URL（OAI-PMH の GetRecord）と、レコードの URI（DOI など。あれば）
+                                "url": oai_getrecord_url(source, rid),
+                                "uri": str(rec_fields.get("URI") or ""),
+                                "fields": rec_fields,
+                            })
                             logger.info(
                                 "EXTERNAL_LLM_RERANK | rank=%d | source=%s | id=%s | title=%s | reason=%s",
-                                rank,
-                                source,
-                                rid,
-                                rec_title[:60],
-                                reason[:80],
+                                rank, source, rid, rec_title[:60], reason[:80],
                             )
-                        jdcat_vector_search_log.append(
-                            {
-                                "query": ", ".join(keyword_strings),
-                                "candidate_pool_size": len(candidate_pool),
-                                "top_hits": top_hits,
-                                "llm_prompt": rerank_result.get("prompt", ""),
-                                "llm_response": rerank_result.get("response", ""),
-                                "usage": rerank_result.get("usage"),
-                            }
-                        )
+                        jdcat_vector_search_log.append({
+                            "query": ", ".join(keyword_strings),
+                            "candidate_pool_size": len(candidate_pool),
+                            "top_hits": top_hits,
+                            "llm_prompt": rerank_result.get("prompt", ""),
+                            "llm_response": rerank_result.get("response", ""),
+                            "usage": rerank_result.get("usage"),
+                        })
                 except Exception as e:
                     logger.error("OAI_PMH_SEARCH_ERROR | error=%s", e)
 
@@ -1088,35 +930,23 @@ if uploaded_files:
             for r in external_records:
                 f = r.get("fields") or {}
                 ext_title = (f.get("タイトル") or "").strip()
-                uri_raw = (f.get("URI") or "").strip()
-                topic_raw = (f.get("トピック") or "").strip()
-                if uri_raw:
-                    for u in (s.strip() for s in uri_raw.split(";")):
-                        if not u:
-                            continue
-                        if u not in external_uri_parts:
-                            external_uri_parts.append(u)
-                        if ext_title:
-                            entry = f"{ext_title} ({u})"
-                            if entry not in external_rel_parts:
-                                external_rel_parts.append(entry)
-                if topic_raw:
-                    for t in (s.strip() for s in topic_raw.split(";")):
-                        if t and t not in external_topic_parts:
-                            external_topic_parts.append(t)
-            metadata_obj["関連情報"] = (
-                "; ".join(external_rel_parts) if external_rel_parts else "該当なし"
-            )
-            all_field_prompts["関連情報"] = (
-                "(LLM未使用 / 外部リポジトリ取得データから生成)"
-            )
+                for u in split_values(f.get("URI")):
+                    if u not in external_uri_parts:
+                        external_uri_parts.append(u)
+                    if ext_title:
+                        entry = f"{ext_title} ({u})"
+                        if entry not in external_rel_parts:
+                            external_rel_parts.append(entry)
+                for t in split_values(f.get("トピック")):
+                    if t not in external_topic_parts:
+                        external_topic_parts.append(t)
+            metadata_obj["関連情報"] = join_values(external_rel_parts) or "該当なし"
+            all_field_prompts["関連情報"] = "(LLM未使用 / 外部リポジトリ取得データから生成)"
             all_field_responses["関連情報"] = metadata_obj["関連情報"]
             all_field_usage["関連情報"] = None
             logger.info(
                 "EXTERNAL_DERIVED | 関連情報=%s | external_uri_count=%d | external_topic_count=%d",
-                metadata_obj["関連情報"][:120],
-                len(external_uri_parts),
-                len(external_topic_parts),
+                metadata_obj["関連情報"][:120], len(external_uri_parts), len(external_topic_parts),
             )
 
             _show_processing()
@@ -1133,54 +963,47 @@ if uploaded_files:
             if phase1_title and phase1_title != "該当なし":
                 survey_name_values.append(phase1_title)
             if phase1_other_title and phase1_other_title != "該当なし":
-                for v in phase1_other_title.split(";"):
-                    v = v.strip()
-                    if v and v not in survey_name_values:
+                for v in split_values(phase1_other_title):
+                    if v not in survey_name_values:
                         survey_name_values.append(v)
             llm_processor.current_survey_name = "\n".join(survey_name_values)
+            # 統制語彙に変換できた項目は、変換の結果をそのまま値にする（LLM に渡すと値が書き換えられることがあるため）
+            for fname, vocab_value in vocab_final_values.items():
+                metadata_obj[fname] = vocab_value
+                all_field_prompts[fname] = "(LLM未使用 / 統制語彙への変換の結果)"
+                all_field_responses[fname] = vocab_value
+                all_field_usage[fname] = None
             remaining_field_texts = {
-                k: v
-                for k, v in field_chunk_texts.items()
-                if k not in PHASE1_FIELDS and k not in EXTERNAL_DERIVED_FIELDS
+                k: v for k, v in field_chunk_texts.items()
+                if k not in PHASE1_FIELDS and k not in EXTERNAL_DERIVED_FIELDS and k not in vocab_final_values
             }
             with ThreadPoolExecutor(max_workers=EXTRACT_MAX_WORKERS) as executor:
                 futures = {
-                    executor.submit(
-                        llm_processor.extract_field,
-                        fname,
-                        field_desc_map[fname] if fname in FIELDS_WITH_DESC else "",
-                        ftxt,
-                    ): fname
+                    executor.submit(llm_processor.extract_field, fname, field_desc_map[fname] if fname in FIELDS_WITH_DESC else "", ftxt): fname
                     for fname, ftxt in remaining_field_texts.items()
                 }
                 for future in as_completed(futures):
-                    field_name, value, prompt_text, raw_response, usage = (
-                        future.result()
-                    )
+                    field_name, value, prompt_text, raw_response, usage = future.result()
                     metadata_obj[field_name] = value
                     all_field_prompts[field_name] = prompt_text
                     all_field_responses[field_name] = raw_response
                     all_field_usage[field_name] = usage
 
             # URI / トピック: LLM抽出結果に外部レコードの値をマージ
-            def _merge_with_external(
-                field_name: str, external_parts: list[str]
-            ) -> None:
+            def _merge_with_external(field_name: str, external_parts: list[str]) -> None:
                 llm_value = str(metadata_obj.get(field_name, "")).strip()
                 merged: list[str] = []
                 if llm_value and llm_value != "該当なし":
-                    for v in (s.strip() for s in llm_value.split(";")):
-                        if v and v not in merged:
+                    for v in split_values(llm_value):
+                        if v not in merged:
                             merged.append(v)
                 for v in external_parts:
                     if v not in merged:
                         merged.append(v)
-                metadata_obj[field_name] = "; ".join(merged) if merged else "該当なし"
+                metadata_obj[field_name] = join_values(merged) or "該当なし"
                 logger.info(
                     "FIELD_MERGE | field=%s | llm=%s | external=%d | merged=%s",
-                    field_name,
-                    llm_value[:80],
-                    len(external_parts),
+                    field_name, llm_value[:80], len(external_parts),
                     metadata_obj[field_name][:120],
                 )
 
@@ -1189,33 +1012,56 @@ if uploaded_files:
             _merge_with_external("URI", external_uri_parts)
             _merge_with_external("トピック", external_topic_parts)
 
+            # 統制語彙の項目は、語彙リストにある値だけをリストの表記で残す。変換できなかった項目は Phase 2 の LLM が
+            # 生成した値で、トピックは外部データの値も統合しているため、リストにない値が含まれることがある
+            for fname, vocab_list in CONTROLLED_VOCABULARY.items():
+                before = str(metadata_obj.get(fname) or "")
+                matched, dropped = _match_vocab_values(before, vocab_list)
+                after = join_values(matched) if matched else "該当なし"
+                if dropped:
+                    vocab_dropped[fname] = list(dict.fromkeys(vocab_dropped.get(fname, []) + dropped))
+                if after != before:
+                    metadata_obj[fname] = after
+                    logger.info(
+                        "VOCAB_VALIDATE | run_id=%s | field=%s | before=%s | after=%s",
+                        recorder.run_id, fname, before[:200], after[:200],
+                    )
+
             # 「その他のタイトル」が「タイトル」と重複している値を除去
             title_value = str(metadata_obj.get("タイトル", "")).strip()
             other_title_value = str(metadata_obj.get("その他のタイトル", "")).strip()
             if title_value and other_title_value:
-                other_titles = [
-                    t.strip() for t in other_title_value.split(";") if t.strip()
-                ]
+                other_titles = split_values(other_title_value)
                 filtered = [t for t in other_titles if t != title_value]
                 if not filtered:
                     metadata_obj["その他のタイトル"] = "該当なし"
-                    logger.info(
-                        "OTHER_TITLE_DEDUP | all duplicates removed (title=%s)",
-                        title_value[:60],
-                    )
+                    logger.info("OTHER_TITLE_DEDUP | all duplicates removed (title=%s)", title_value[:60])
                 elif len(filtered) != len(other_titles):
-                    metadata_obj["その他のタイトル"] = "; ".join(filtered)
-                    logger.info(
-                        "OTHER_TITLE_DEDUP | removed duplicates of title=%s",
-                        title_value[:60],
-                    )
+                    metadata_obj["その他のタイトル"] = join_values(filtered)
+                    logger.info("OTHER_TITLE_DEDUP | removed duplicates of title=%s", title_value[:60])
+
+            # 複数の値の区切りを「; 」にそろえる（LLM は全角の「；」で区切ることや、区切りの前後の空白が
+            # そろわないことがある）。以降の処理ログ・ダウンロード用ファイル・根拠情報は、そろえた後の値を使う。
+            # Phase 2 は完了した順に値が入るため、項目の順（METADATA_FIELDS）で処理して記録の順をそろえる
+            separator_normalized_fields = []
+            for field in METADATA_FIELDS:
+                field_name = field["name"]
+                value = metadata_obj.get(field_name)
+                if isinstance(value, str) and (";" in value or "；" in value):
+                    normalized_value = join_values(split_values(value)) or "該当なし"
+                    if normalized_value != value:
+                        metadata_obj[field_name] = normalized_value
+                        separator_normalized_fields.append(field_name)
+            if separator_normalized_fields:
+                logger.info(
+                    "VALUE_SEPARATOR_NORMALIZED | run_id=%s | fields=%s",
+                    recorder.run_id, ",".join(separator_normalized_fields),
+                )
 
             # ── ファイル①: 設定パラメータログ ──
             token_usage = token_tracker.snapshot()
             total_cost_usd, cost_breakdown = calculate_cost(token_usage)
-            _total_cost_by_purpose, purpose_breakdown = calculate_cost_by_purpose(
-                token_usage
-            )
+            _total_cost_by_purpose, purpose_breakdown = calculate_cost_by_purpose(token_usage)
             # 用途は KNOWN_PURPOSES の順で並べ、未知の purpose があれば末尾に追加
             ordered_purposes = [p for p in KNOWN_PURPOSES if p in purpose_breakdown]
             for p in purpose_breakdown.keys():
@@ -1223,12 +1069,8 @@ if uploaded_files:
                     ordered_purposes.append(p)
             with recorder.open_log("log1_settings.txt") as lf:
                 lf.write(f"LLMモデル: {selected_model} ({model_config['model_id']})\n")
-                lf.write(
-                    "テキスト抽出方法: PyMuPDF（テキスト層がない・文字化けしているファイルは OCR）\n"
-                )
-                lf.write(
-                    f"チャンク分割方法: 句点（。）で分割（句点がない場合は改行。LLM 未使用。{NUM_SPLITS}ファイル）\n"
-                )
+                lf.write("テキスト抽出方法: PyMuPDF（テキスト層がない・文字化けしているファイルは OCR）\n")
+                lf.write(f"チャンク分割方法: 句点（。）で分割（句点がない場合は改行。LLM 未使用。{NUM_SPLITS}ファイル）\n")
                 lf.write("検索方法: ベクトル検索なし（該当項目マッチング）\n")
                 lf.write(f"入力ファイル名: {filenames_for_log}\n")
                 lf.write(f"チャンク数: {total_chunks}\n")
@@ -1237,30 +1079,18 @@ if uploaded_files:
                 lf.write("=" * 40 + "\n")
                 total_input = sum(b["input_tokens"] for b in cost_breakdown.values())
                 total_output = sum(b["output_tokens"] for b in cost_breakdown.values())
-                total_cache_write = sum(
-                    b["cache_write_tokens"] for b in cost_breakdown.values()
-                )
-                total_cache_read = sum(
-                    b["cache_read_tokens"] for b in cost_breakdown.values()
-                )
+                total_cache_write = sum(b["cache_write_tokens"] for b in cost_breakdown.values())
+                total_cache_read = sum(b["cache_read_tokens"] for b in cost_breakdown.values())
                 total_calls = sum(b["calls"] for b in cost_breakdown.values())
                 # 入力トークンはキャッシュ以外の分。キャッシュの書き込み・読み込みは別に示し、入力料金にはそれらの料金も含める
                 for model_id, b in cost_breakdown.items():
                     lf.write(f"\n[{model_id}]\n")
                     lf.write(f"  呼び出し回数: {b['calls']}\n")
-                    lf.write(
-                        f"  入力トークン（キャッシュ以外）: {b['input_tokens']:,}\n"
-                    )
-                    lf.write(
-                        f"  キャッシュ書き込みトークン: {b['cache_write_tokens']:,}\n"
-                    )
-                    lf.write(
-                        f"  キャッシュ読み込みトークン: {b['cache_read_tokens']:,}\n"
-                    )
+                    lf.write(f"  入力トークン（キャッシュ以外）: {b['input_tokens']:,}\n")
+                    lf.write(f"  キャッシュ書き込みトークン: {b['cache_write_tokens']:,}\n")
+                    lf.write(f"  キャッシュ読み込みトークン: {b['cache_read_tokens']:,}\n")
                     lf.write(f"  出力トークン: {b['output_tokens']:,}\n")
-                    lf.write(
-                        f"  入力料金（キャッシュを含む）: ${b['input_cost_usd']:.4f}\n"
-                    )
+                    lf.write(f"  入力料金（キャッシュを含む）: ${b['input_cost_usd']:.4f}\n")
                     lf.write(f"  出力料金: ${b['output_cost_usd']:.4f}\n")
                     lf.write(f"  小計: ${b['total_cost_usd']:.4f}\n")
                 lf.write("\n" + "=" * 40 + "\n")
@@ -1271,19 +1101,11 @@ if uploaded_files:
                     label = PURPOSE_LABELS.get(p, p)
                     lf.write(f"\n[{label} (purpose={p})]\n")
                     lf.write(f"  呼び出し回数: {b['calls']}\n")
-                    lf.write(
-                        f"  入力トークン（キャッシュ以外）: {b['input_tokens']:,}\n"
-                    )
-                    lf.write(
-                        f"  キャッシュ書き込みトークン: {b['cache_write_tokens']:,}\n"
-                    )
-                    lf.write(
-                        f"  キャッシュ読み込みトークン: {b['cache_read_tokens']:,}\n"
-                    )
+                    lf.write(f"  入力トークン（キャッシュ以外）: {b['input_tokens']:,}\n")
+                    lf.write(f"  キャッシュ書き込みトークン: {b['cache_write_tokens']:,}\n")
+                    lf.write(f"  キャッシュ読み込みトークン: {b['cache_read_tokens']:,}\n")
                     lf.write(f"  出力トークン: {b['output_tokens']:,}\n")
-                    lf.write(
-                        f"  入力料金（キャッシュを含む）: ${b['input_cost_usd']:.4f}\n"
-                    )
+                    lf.write(f"  入力料金（キャッシュを含む）: ${b['input_cost_usd']:.4f}\n")
                     lf.write(f"  出力料金: ${b['output_cost_usd']:.4f}\n")
                     lf.write(f"  小計: ${b['total_cost_usd']:.4f}\n")
                     if len(b.get("by_model") or {}) > 1:
@@ -1303,26 +1125,15 @@ if uploaded_files:
             logger.info(
                 "LLM_COST | run_id=%s | total_calls=%d | input_tokens=%d | output_tokens=%d | "
                 "cache_write_tokens=%d | cache_read_tokens=%d | total_cost_usd=%.4f",
-                recorder.run_id,
-                total_calls,
-                total_input,
-                total_output,
-                total_cache_write,
-                total_cache_read,
-                total_cost_usd,
+                recorder.run_id, total_calls, total_input, total_output,
+                total_cache_write, total_cache_read, total_cost_usd,
             )
             for p, b in purpose_breakdown.items():
                 logger.info(
                     "LLM_COST_BY_PURPOSE | run_id=%s | purpose=%s | calls=%d | input=%d | output=%d | "
                     "cache_write=%d | cache_read=%d | cost_usd=%.4f",
-                    recorder.run_id,
-                    p,
-                    b["calls"],
-                    b["input_tokens"],
-                    b["output_tokens"],
-                    b["cache_write_tokens"],
-                    b["cache_read_tokens"],
-                    b["total_cost_usd"],
+                    recorder.run_id, p, b["calls"], b["input_tokens"], b["output_tokens"],
+                    b["cache_write_tokens"], b["cache_read_tokens"], b["total_cost_usd"],
                 )
 
             # ── ファイル③: 該当項目マッチング結果 ──
@@ -1331,12 +1142,8 @@ if uploaded_files:
                     field_name = field["name"]
                     matched = field_chunks_map.get(field_name, [])
                     lf.write(f"【項目: {field_name}】 マッチ数: {len(matched)}\n")
-                    for rank, (chunk_text, doc_no, src_file, *_) in enumerate(
-                        matched, 1
-                    ):
-                        lf.write(
-                            f"  チャンク {rank} (通番{doc_no}, {src_file}): {chunk_text[:200]}\n"
-                        )
+                    for rank, (chunk_text, doc_no, src_file, *_) in enumerate(matched, 1):
+                        lf.write(f"  チャンク {rank} (通番{doc_no}, {src_file}): {chunk_text[:200]}\n")
                     lf.write("=" * 80 + "\n\n")
 
             # ── ファイル④: LLMプロンプト ──
@@ -1369,9 +1176,7 @@ if uploaded_files:
                     prompt_text = log_entry["prompt"]
                     resp_text = log_entry["response"]
                     # Step1 は機械的分割 (LLM未使用)
-                    lf.write(
-                        f"【テキスト分割 {idx + 1}/{NUM_SPLITS}】 (LLM未使用 / 句点分割)\n"
-                    )
+                    lf.write(f"【テキスト分割 {idx + 1}/{NUM_SPLITS}】 (LLM未使用 / 句点分割)\n")
                     lf.write("-" * 40 + "\n")
                     lf.write("【プロンプト】\n")
                     lf.write(prompt_text)
@@ -1415,7 +1220,13 @@ if uploaded_files:
                     lf.write("\n" + "-" * 40 + "\n")
                     lf.write("【回答】\n")
                     lf.write(vlog["response"] if vlog["response"] else "(空)")
-                    lf.write("\n" + "=" * 80 + "\n\n")
+                    lf.write("\n" + "-" * 40 + "\n")
+                    # 回答のうち、語彙リストにあり、メタデータの値に使うもの（リストの表記にそろえたもの）
+                    lf.write("【語彙リストとの照合の結果（メタデータに使う値）】\n")
+                    lf.write((vlog["matched"] or "（リスト内の値がないため変換しない）") + "\n")
+                    if vlog["dropped"]:
+                        lf.write(f"（リストにない値を除外：{join_values(vlog['dropped'])}）\n")
+                    lf.write("=" * 80 + "\n\n")
 
             # ── ファイル⑦: 外部データの検索（JDCAT のキーワード検索・BM25 検索・再ランキング） ──
             with recorder.open_log("log7_jdcat_search.txt") as lf:
@@ -1426,7 +1237,7 @@ if uploaded_files:
                     for entry in jdcat_keyword_search_log:
                         lf.write(f"キーワード: {entry['keyword']}\n")
                         lf.write(f"ヒット数: {len(entry['hits'])}\n")
-                        for i, h in enumerate(entry["hits"], 1):
+                        for i, h in enumerate(entry['hits'], 1):
                             lf.write(f"  {i}. id={h['id']} | title={h['title']}\n")
                         lf.write("\n")
                 else:
@@ -1443,9 +1254,7 @@ if uploaded_files:
                         lf.write("各クエリのヒット:\n")
                         for h in entry["per_query_hits"]:
                             hits_list = h.get("hits") or []
-                            lf.write(
-                                f"  - query={h['query'][:60]} | hits={len(hits_list)}\n"
-                            )
+                            lf.write(f"  - query={h['query'][:60]} | hits={len(hits_list)}\n")
                             for hit in hits_list:
                                 lf.write(
                                     f"      [{hit.get('source','')}] score={hit.get('score',0):.4f} "
@@ -1460,17 +1269,13 @@ if uploaded_files:
                     for entry in jdcat_vector_search_log:
                         lf.write(f"判定に使用した調査名候補: {entry['query']}\n")
                         # 再ランキングの記録には、必ず候補プールのサイズを入れている
-                        lf.write(
-                            f"候補プールのサイズ: {entry['candidate_pool_size']}\n"
-                        )
+                        lf.write(f"候補プールのサイズ: {entry['candidate_pool_size']}\n")
                         hits = entry.get("top_hits") or []
                         if hits:
                             lf.write(f"LLMが選出した上位{len(hits)}件:\n")
                             for h in hits:
                                 rank = h.get("rank", "-")
-                                lf.write(
-                                    f"  {rank}. [{h.get('origin','')}/{h.get('source','')}] id={h['id']}\n"
-                                )
+                                lf.write(f"  {rank}. [{h.get('origin','')}/{h.get('source','')}] id={h['id']}\n")
                                 lf.write(f"     title={h['title']}\n")
                                 reason = h.get("reason", "")
                                 if reason:
@@ -1491,9 +1296,7 @@ if uploaded_files:
                             lf.write("\n")
                         lf.write("\n")
                 else:
-                    lf.write(
-                        "(候補プールが空のため、再ランキングは実行されませんでした)\n\n"
-                    )
+                    lf.write("(候補プールが空のため、再ランキングは実行されませんでした)\n\n")
 
             # ── ファイル⑧: 調査名抽出（機械的 or LLM） ──
             with recorder.open_log("log8_survey_name.txt") as lf:
@@ -1505,10 +1308,7 @@ if uploaded_files:
                         "llm": "LLM抽出（機械的抽出不可のためフォールバック）",
                         "not_found": "LLM抽出（機械的抽出不可のためフォールバック。LLM の回答は「該当なし」）",
                         "fallback": "抽出失敗（入力先頭200文字をフォールバック）",
-                    }.get(
-                        survey_name_info.get("method", ""),
-                        survey_name_info.get("method", ""),
-                    )
+                    }.get(survey_name_info.get("method", ""), survey_name_info.get("method", ""))
                     names_list = survey_name_info.get("names", [])
                     lf.write(f"抽出方法: {method_label}\n")
                     lf.write(f"抽出件数: {len(names_list)}\n")
@@ -1518,16 +1318,17 @@ if uploaded_files:
                             lf.write(f"  - {n}\n")
                     else:
                         lf.write("抽出結果: (なし)\n")
+                    excluded_sentences = survey_name_info.get("excluded")
+                    if excluded_sentences:
+                        lf.write("調査名として扱わなかった文:\n")
+                        for sentence in excluded_sentences:
+                            lf.write(f"  - {sentence}\n")
                     lf.write("-" * 40 + "\n")
-                    lf.write(
-                        f"【入力テキスト（各ファイルの先頭{SURVEY_NAME_HEAD_CHARS}文字を結合）】\n"
-                    )
+                    lf.write(f"【入力テキスト（各ファイルの先頭{SURVEY_NAME_HEAD_CHARS}文字を結合）】\n")
                     lf.write(survey_name_info.get("input", ""))
                     lf.write("\n" + "-" * 40 + "\n")
                     if survey_name_info.get("prompt"):
-                        lf.write(
-                            f"LLM使用量: {_format_usage(survey_name_info.get('usage'))}\n"
-                        )
+                        lf.write(f"LLM使用量: {_format_usage(survey_name_info.get('usage'))}\n")
                         lf.write("-" * 40 + "\n")
                         lf.write("【LLMプロンプト】\n")
                         lf.write(survey_name_info["prompt"])
@@ -1547,14 +1348,12 @@ if uploaded_files:
                 value = metadata_obj.get(field["name"], "")
                 if value is None:
                     value = ""
-                results.append(
-                    {
-                        "no": field["no"],
-                        "name": field["name"],
-                        "ddi": field["ddi"],
-                        "value": str(value),
-                    }
-                )
+                results.append({
+                    "no": field["no"],
+                    "name": field["name"],
+                    "ddi": field["ddi"],
+                    "value": str(value),
+                })
 
             # ── ダウンロード用ファイル（CSV・TSV・JSON）を作業フォルダに保存し、S3 へ出力する ──
             # 画面のダウンロードと同じ内容・同じ名前にする（OutputWriter.build_output_files）。
@@ -1564,18 +1363,13 @@ if uploaded_files:
                 for out in OutputWriter.build_output_files(results, output_base):
                     recorder.save_output(out.name, out.data, out.content_type)
             except Exception as e:
-                logger.exception(
-                    "OUTPUT_FILES_ERROR | run_id=%s | error=%s", recorder.run_id, e
-                )
+                logger.exception("OUTPUT_FILES_ERROR | run_id=%s | error=%s", recorder.run_id, e)
 
             logger.info(
                 "METADATA_EXTRACTION_COMPLETE | run_id=%s | elapsed_seconds=%.2f",
-                recorder.run_id,
-                time.time() - start_time,
+                recorder.run_id, time.time() - start_time,
             )
-            status_placeholder.markdown(
-                '<div class="status-done">処理完了</div>', unsafe_allow_html=True
-            )
+            status_placeholder.markdown('<div class="status-done">処理完了</div>', unsafe_allow_html=True)
             button_placeholder.button(
                 "メタデータ生成開始",
                 type="primary",
@@ -1594,38 +1388,27 @@ if uploaded_files:
                 uri_by_record = {r["record_id"]: r["uri"] for r in external_records}
                 for entry in jdcat_vector_search_log:
                     for h in entry.get("top_hits") or []:
-                        selected_external.append(
-                            {
-                                "source": h.get("source", ""),
-                                "record_id": h.get("id", ""),
-                                "title": h.get("title", ""),
-                                "url": oai_getrecord_url(
-                                    h.get("source", ""), h.get("id", "")
-                                ),
-                                "uri": uri_by_record.get(h.get("id", ""), ""),
-                                "origin": h.get("origin", ""),
-                                "rank": h.get("rank"),
-                                "reason": h.get("reason", ""),
-                            }
-                        )
+                        selected_external.append({
+                            "source": h.get("source", ""),
+                            "record_id": h.get("id", ""),
+                            "title": h.get("title", ""),
+                            "url": oai_getrecord_url(h.get("source", ""), h.get("id", "")),
+                            "uri": uri_by_record.get(h.get("id", ""), ""),
+                            "origin": h.get("origin", ""),
+                            "rank": h.get("rank"),
+                            "reason": h.get("reason", ""),
+                        })
                 run_info = EvidenceBuilder.build_run_info(
                     run_id=recorder.run_id,
                     user_id=user_id,
-                    model={
-                        "label": selected_model,
-                        "model_id": model_config["model_id"],
-                    },
+                    model={"label": selected_model, "model_id": model_config["model_id"]},
                     pdf_bytes=all_pdf_bytes,
-                    page_counts={
-                        k: len(v) for k, v in text_extractor.all_page_texts.items()
-                    },
+                    page_counts={k: len(v) for k, v in text_extractor.all_page_texts.items()},
                     template_files=describe_template_files(REPO_ROOT, TEMPLATE_FILES),
                     external_search={
                         "enabled": bool(use_oai_search),
                         "repositories": list(selected_repos),
-                        "queries": [
-                            e.get("query", "") for e in jdcat_vector_search_log
-                        ],
+                        "queries": [e.get("query", "") for e in jdcat_vector_search_log],
                         "selected_records": selected_external,
                     },
                     settings={
@@ -1640,12 +1423,10 @@ if uploaded_files:
                     skipped_fields=skipped_fields,
                     vocab_sources=vocab_source_refs,
                     vocab_converted=vocab_final_values,
+                    vocab_dropped=vocab_dropped,
                     external_records=external_records,
                     external_derived_fields=EXTERNAL_DERIVED_FIELDS,
-                    merged_external={
-                        "URI": external_uri_parts,
-                        "トピック": external_topic_parts,
-                    },
+                    merged_external={"URI": external_uri_parts, "トピック": external_topic_parts},
                     pre_merge_values=pre_merge_values,
                     file_ordered_chunks=file_ordered_chunks,
                     file_chunk_pages=file_chunk_pages,
@@ -1660,24 +1441,17 @@ if uploaded_files:
                 ).build(run_info)
                 # 作業フォルダに保存し、S3 へ出力する（S3 への出力の失敗は RunRecorder 内で記録し、画面表示は続ける）
                 recorder.save_evidence(evidence)
-                st.session_state.all_evidence[filenames] = EvidenceBuilder.for_display(
-                    evidence
-                )
+                st.session_state.all_evidence[filenames] = EvidenceBuilder.for_display(evidence)
             except Exception as e:
-                logger.exception(
-                    "EVIDENCE_BUILD_ERROR | run_id=%s | error=%s", recorder.run_id, e
-                )
+                logger.exception("EVIDENCE_BUILD_ERROR | run_id=%s | error=%s", recorder.run_id, e)
                 # 生成記録を作成できなかった場合は根拠情報表示欄を表示しない
                 # （同じファイルで以前に生成した根拠情報が残っていると、今回の結果に対して表示されてしまう）
                 st.session_state.all_evidence.pop(filenames, None)
 
             logger.info(
                 "RUN_END | run_id=%s | local_dir=%s | s3_bucket=%s | uploaded=%d | failed=%s",
-                recorder.run_id,
-                recorder.local_dir,
-                recorder.s3_bucket,
-                len(recorder.uploaded_keys()),
-                recorder.failed_uploads(),
+                recorder.run_id, recorder.local_dir, recorder.s3_bucket,
+                len(recorder.uploaded_keys()), recorder.failed_uploads(),
             )
         except Exception as e:
             # 生成中の想定外の例外。利用者には詳細（スタックトレース、サーバー内のパス、モデル ID など）を見せず、
@@ -1707,13 +1481,12 @@ if uploaded_files:
     for filename, results in st.session_state.get("all_results", {}).items():
         st.markdown(f"---\n### {filename}")
 
-        base_name = st.session_state.get("all_output_names", {}).get(
-            filename
-        ) or output_base_name(filename.split(", "))
-        # S3 に保存したファイルと同じ内容・名前（CSV は BOM 付き、TSV・JSON は BOM なしの UTF-8）
-        csv_file, tsv_file, json_file = OutputWriter.build_output_files(
-            results, base_name
+        base_name = (
+            st.session_state.get("all_output_names", {}).get(filename)
+            or output_base_name(filename.split(", "))
         )
+        # S3 に保存したファイルと同じ内容・名前（CSV は BOM 付き、TSV・JSON は BOM なしの UTF-8）
+        csv_file, tsv_file, json_file = OutputWriter.build_output_files(results, base_name)
         # ボタン名は Markdown として描画されるため、行末スペース2つ＋改行で「でダウンロード」を2行目に送る
         col_csv, col_tsv, col_json = st.columns(3)
         with col_csv:
@@ -1747,20 +1520,12 @@ if uploaded_files:
             )
 
         for r in results:
-            st.markdown(
-                f'<div class="field-label">{html.escape(r["name"])}：</div>',
-                unsafe_allow_html=True,
-            )
-            st.markdown(
-                f'<div class="field-value">{html.escape(r["value"])}</div>',
-                unsafe_allow_html=True,
-            )
+            st.markdown(f'<div class="field-label">{html.escape(r["name"])}：</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="field-value">{html.escape(r["value"])}</div>', unsafe_allow_html=True)
             field_evidence = find_field_evidence(
                 st.session_state.get("all_evidence", {}).get(filename), r["name"]
             )
             if field_evidence:
                 with st.expander("根拠情報"):
                     # evidence_to_html 内で LLM/PDF 由来のテキストはすべて html.escape 済み
-                    st.markdown(
-                        evidence_to_html(field_evidence), unsafe_allow_html=True
-                    )
+                    st.markdown(evidence_to_html(field_evidence), unsafe_allow_html=True)
