@@ -46,6 +46,57 @@ def _strip_unmatched_closing_bracket(name: str) -> str:
     return name
 
 
+# LLM の応答で調査名を囲む括弧（開き括弧 → 閉じ括弧）と引用符
+_NAME_BRACKETS = {"「": "」", "『": "』"}
+_NAME_QUOTES = ('"', "'")
+
+
+def _matching_close_index(text: str, start: int) -> int:
+    """text[start] の開き括弧（「 か 『）に対応する閉じ括弧の位置を返す。なければ -1。
+
+    同じ種類の括弧の入れ子を数える（`「「はたらく」意識」` の先頭の「には、末尾の」が対応する）。
+    """
+    opening = text[start]
+    closing = _NAME_BRACKETS[opening]
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == opening:
+            depth += 1
+        elif text[i] == closing:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _strip_enclosing_quotes(name: str) -> str:
+    """前後の空白を除き、名前全体を囲む括弧・引用符があれば、外側の 1 組だけを除く。
+
+    除くのは、先頭の「『に対応する閉じ括弧が末尾にある場合と、先頭と末尾が同じ引用符の場合だけ。
+    `「はたらく」意識に関するアンケート` の「」のような名前の一部の括弧は残す。
+    """
+    name = name.strip()
+    if name[:1] in _NAME_BRACKETS and _matching_close_index(name, 0) == len(name) - 1:
+        return name[1:-1].strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in _NAME_QUOTES:
+        return name[1:-1].strip()
+    return name
+
+
+def _bracketed_segments(sentence: str) -> list[str]:
+    """文の中の最も外側の「」『』の中身を、現れる順に返す。対応する閉じ括弧のない開き括弧は読み飛ばす。"""
+    segments = []
+    i = 0
+    while i < len(sentence):
+        end = _matching_close_index(sentence, i) if sentence[i] in _NAME_BRACKETS else -1
+        if end >= 0:
+            segments.append(sentence[i + 1:end])
+            i = end + 1
+        else:
+            i += 1
+    return segments
+
+
 class LLMProcessor:
     """チャンク分割（句点で区切る。句点がない場合は改行。LLM は使わない）・項目付与・統制語彙変換・項目抽出・
     調査名の抽出・外部レコードの再ランキングを担う処理。
@@ -69,7 +120,8 @@ class LLMProcessor:
         # 参考例との照合ガイドとしてプロンプトに含める。
         self.current_survey_name = ""
 
-    # 各ファイルの先頭のテキストから調査名を抽出（複数候補に対応、戻り値の "names" は list[str]）
+    # 各ファイルの先頭のテキストから調査名を抽出（複数候補に対応、戻り値の "names" は list[str]。
+    # "excluded" は LLM の応答のうち、調査名として扱わなかった文の list[str]）
     def extract_survey_name(self, chunk_text, fname=""):
         # 機械的抽出: テキスト中の「調査名: ...」表現を全件取得し、重複除去で順序保持
         mech_matches = re.findall(
@@ -91,6 +143,7 @@ class LLMProcessor:
                 "prompt": "",
                 "response": "",
                 "usage": _empty_usage("survey_name"),
+                "excluded": [],
             }
 
         logger.info("SURVEY_NAME_EXTRACT_START | file=%s | text_len=%d", fname, len(chunk_text))
@@ -118,6 +171,9 @@ class LLMProcessor:
                 last_usage = resp.usage
                 # マークダウン見出し・空行・前置きラベルをスキップして調査名行を抽出
                 names: list[str] = []
+                # 行末が「。」の行は調査名ではなく文とみなし、文の中の「」『』で囲まれた部分だけを調査名の候補にする
+                sentences: dict[str, None] = {}  # 文の行（重複を除き、出現順）
+                names_in_sentences: set[str] = set()
                 answered_none = False  # 指示どおり「該当なし」と答えたか
                 for line in resp_text.splitlines():
                     s = line.strip()
@@ -125,14 +181,34 @@ class LLMProcessor:
                         continue
                     if s.startswith("-") or s.startswith("*"):
                         s = s.lstrip("-* 　").strip()
-                    s = s.strip("「」『』\"' 　")
-                    if s == "該当なし":
+                    s = _strip_enclosing_quotes(s)
+                    if s.removesuffix("。") == "該当なし":
                         answered_none = True
                         continue
-                    if not s:
-                        continue
-                    if s not in names:
-                        names.append(s)
+                    is_sentence = s.endswith("。")
+                    if is_sentence:
+                        sentences[s] = None
+                        candidates = [_strip_enclosing_quotes(seg) for seg in _bracketed_segments(s)]
+                    else:
+                        candidates = [s]
+                    for c in candidates:
+                        if not c or c == "該当なし":
+                            continue
+                        if is_sentence:
+                            names_in_sentences.add(c)
+                        if c not in names:
+                            names.append(c)
+                excluded = list(sentences)
+                if excluded:
+                    # 文は LLM の応答の一部のため、INFO には件数だけを出す
+                    logger.info("SURVEY_NAME_SENTENCE | file=%s | sentences=%d | extracted=%d",
+                                fname, len(excluded), len(names_in_sentences))
+                    logger.debug("SURVEY_NAME_SENTENCE_TEXT | file=%s | sentences=%s", fname, "; ".join(excluded))
+                if not names and excluded and not answered_none:
+                    # 文から調査名を取り出せず、「該当なし」とも答えていない場合は、文をそのまま調査名にする
+                    # （扱わなかった文はなくなる）
+                    names = excluded
+                    excluded = []
                 if not names and answered_none:
                     # 調査名がないという正常な回答。再試行せず、調査名なしとして返す（外部データはタイトルなどで検索する）
                     logger.info("SURVEY_NAME_NOT_FOUND | file=%s", fname)
@@ -143,6 +219,7 @@ class LLMProcessor:
                         "prompt": prompt,
                         "response": resp_text,
                         "usage": last_usage,
+                        "excluded": excluded,
                     }
                 if not names:
                     raise ValueError("empty survey name")
@@ -155,6 +232,7 @@ class LLMProcessor:
                     "prompt": prompt,
                     "response": resp_text,
                     "usage": last_usage,
+                    "excluded": excluded,
                 }
             except Exception as e:
                 if attempt < max_retries - 1:
@@ -171,6 +249,7 @@ class LLMProcessor:
             "prompt": prompt,
             "response": last_resp_text,
             "usage": last_usage,
+            "excluded": [],
         }
 
     # JDCAT + JGSSDDS/RUDA/CSRDA の候補を統合してLLMで再ランキング
@@ -507,6 +586,11 @@ class LLMProcessor:
                 value = obj.get(extract_as, "")
                 prompt_text = output.annotations.get("prompt", "")
                 raw_response = output.annotations.get("response", "")
+                # Text がない項目で応答から値を得られなかった場合（JSON 以外の応答など）は、
+                # 該当する記述がないものとして「該当なし」にする
+                if not chunk_texts.strip() and (value is None or (isinstance(value, str) and not value.strip())):
+                    value = "該当なし"
+                    logger.info("FIELD_EXTRACT_NO_TEXT_AS_NONE | field=%s", field_name)
                 logger.info("FIELD_EXTRACT_DONE | field=%s | value=%s", field_name, str(value)[:100])
                 logger.warning("ELAPSED | FIELD_EXTRACT | field=%s | elapsed=%.1fs",
                                field_name, time.time() - self.start_time)

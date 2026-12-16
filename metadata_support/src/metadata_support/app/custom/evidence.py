@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+from metadata_support.app.custom.value_utils import split_values
 from metadata_support.wrappers.literature.oai_pmh_wrapper import repository_display_name
 
 logger = logging.getLogger(__name__)
@@ -93,10 +94,6 @@ def _is_empty_value(value) -> bool:
     return v == "" or v == NO_VALUE
 
 
-def _split_values(value) -> list[str]:
-    return [p.strip() for p in str(value or "").split(";") if p.strip()]
-
-
 def _to_jsonable(obj):
     """usage オブジェクト等を JSON 化できる形に変換する。"""
     if obj is None or isinstance(obj, (str, int, float, bool)):
@@ -125,6 +122,7 @@ class EvidenceBuilder:
       - skipped_fields: {項目名: 理由} 生成をスキップした項目
       - vocab_sources: {項目名: [ChunkRef]} 統制語彙変換の元にした原文チャンク
       - vocab_converted: {項目名: 変換結果}（変換できなかった項目は含まない）
+      - vocab_dropped: {項目名: [統制語彙のリストにないため除いた値]}（変換の結果と最終の値の両方から除いたもの）
       - external_records: [{source, record_id, title, fields}] 参照した外部レコード
       - external_derived_fields: 外部レコードのみから生成した項目（関連情報）
       - merged_external: {項目名: [外部レコード由来の値]} LLM 値と統合した項目（URI/トピック）
@@ -143,6 +141,7 @@ class EvidenceBuilder:
         skipped_fields: dict[str, str] | None = None,
         vocab_sources: dict[str, list[ChunkRef]] | None = None,
         vocab_converted: dict[str, str] | None = None,
+        vocab_dropped: dict[str, list[str]] | None = None,
         external_records: list[dict] | None = None,
         external_derived_fields=None,
         merged_external: dict[str, list[str]] | None = None,
@@ -158,6 +157,7 @@ class EvidenceBuilder:
         self.skipped_fields = skipped_fields or {}
         self.vocab_sources = vocab_sources or {}
         self.vocab_converted = vocab_converted or {}
+        self.vocab_dropped = vocab_dropped or {}
         self.external_records = external_records or []
         self.external_derived_fields = set(external_derived_fields or ())
         self.merged_external = merged_external or {}
@@ -220,7 +220,7 @@ class EvidenceBuilder:
             value = str(fields.get(field_name) or "").strip()
             if not value:
                 continue
-            if only_values is not None and not (set(_split_values(value)) & set(only_values)):
+            if only_values is not None and not (set(split_values(value)) & set(only_values)):
                 continue
             entries.append({
                 "source": rec.get("source", ""),
@@ -236,11 +236,11 @@ class EvidenceBuilder:
     def _external_exact_match(self, field_name: str, value) -> list[dict]:
         """値が外部レコードの同項目の値と一致する（または全要素が含まれる）レコードを返す。"""
         target = str(value or "").strip()
-        target_parts = set(_split_values(target))
+        target_parts = set(split_values(target))
         matches = []
         for entry in self._external_entries(field_name):
             if entry["value"] == target or (
-                target_parts and target_parts <= set(_split_values(entry["value"]))
+                target_parts and target_parts <= set(split_values(entry["value"]))
             ):
                 matches.append(entry)
         return matches
@@ -288,7 +288,8 @@ class EvidenceBuilder:
                 derivation = DERIVATION_VOCAB
                 notes.append(f"入力文書の記述を統制語彙「{self.vocab_converted[name]}」に変換しています。")
             else:
-                derivation = DERIVATION_NONE
+                # 変換できなかった項目は、参照する記述なしで生成している（値がなければ、後で「該当する値なし」にする）
+                derivation = DERIVATION_NO_REFERENCE
                 notes.append("入力文書の記述を統制語彙に変換できませんでした。")
         elif skipped:
             derivation = DERIVATION_SKIPPED
@@ -312,6 +313,10 @@ class EvidenceBuilder:
                 notes.append("値が外部リポジトリのレコードの値と一致するため、外部レコード由来とみなしています。")
             else:
                 notes.append("値は LLM が外部レコードの例示等から推定した可能性があります。")
+
+        if self.vocab_dropped.get(name):
+            dropped = "".join(f"「{v}」" for v in self.vocab_dropped[name])
+            notes.append(f"生成した値のうち、統制語彙のリストにない値（{dropped}）を除いています。")
 
         if _is_empty_value(value) and derivation not in (DERIVATION_SKIPPED, DERIVATION_NONE):
             if derivation in (DERIVATION_DOCUMENT, DERIVATION_BORROWED, DERIVATION_VOCAB):

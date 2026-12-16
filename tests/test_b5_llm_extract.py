@@ -124,6 +124,52 @@ def test_extract_field_uses_empty_usage_without_llm_call(last_usage):
     assert result[4] == _empty_usage("field_extract")
 
 
+# ── Text がない項目 ───────────────────────────────────────
+NO_TEXT_LOG = "FIELD_EXTRACT_NO_TEXT_AS_NONE | field=概要"
+
+
+@pytest.mark.parametrize("text", ["", " \n　"])
+@pytest.mark.parametrize("obj", [{}, None, {"別の項目": "値"}, {"概要": ""}, {"概要": " \n"}, {"概要": None}])
+def test_extract_field_without_text_returns_none_marker_when_no_value(obj, text, last_usage, caplog):
+    """Text が空（空白だけを含む場合を含む）で、応答から値を得られない場合（解析できない・項目がない・空・null）は、
+    値を「該当なし」にし、そのことと最終の値をログに記録すること（プロンプト・応答・使用量はそのまま返す）。"""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        result = make_processor(FakeExtractor(obj)).extract_field("概要", "", text)
+    assert result == ("概要", "該当なし", "prompt:概要", f"response:{obj}", USAGE)
+    messages = [r.getMessage() for r in caplog.records]
+    assert NO_TEXT_LOG in messages
+    assert "FIELD_EXTRACT_DONE | field=概要 | value=該当なし" in messages
+    assert messages.index(NO_TEXT_LOG) < messages.index("FIELD_EXTRACT_DONE | field=概要 | value=該当なし")
+    assert [r.levelno for r in caplog.records if r.getMessage() == NO_TEXT_LOG] == [logging.INFO]
+
+
+@pytest.mark.parametrize(("obj", "expected"), [({"概要": "参考例の値"}, "参考例の値"), ({"概要": ["値"]}, ["値"])])
+def test_extract_field_without_text_keeps_obtained_value(obj, expected, last_usage, caplog):
+    """Text が空でも、応答から値（文字列以外の値を含む）を得られた場合は、その値を変えずに返すこと。"""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        result = make_processor(FakeExtractor(obj)).extract_field("概要", "", "")
+    assert result[1] == expected
+    assert NO_TEXT_LOG not in caplog.text
+
+
+@pytest.mark.parametrize("obj", [{}, {"概要": ""}])
+def test_extract_field_with_text_keeps_empty_value(obj, last_usage, caplog):
+    """Text がある場合は、応答から値を得られなくても「該当なし」にせず、値を空文字列のまま返すこと。"""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        result = make_processor(FakeExtractor(obj)).extract_field("概要", "", "本文。")
+    assert result[1] == ""
+    assert NO_TEXT_LOG not in caplog.text
+
+
+def test_extract_field_without_text_keeps_empty_value_after_three_failures(sleeps, last_usage, caplog):
+    """Text が空でも、3 回続けて失敗した場合は「該当なし」にせず、値を空にして返すこと。"""
+    extractor = FakeExtractor(RuntimeError("e1"), RuntimeError("e2"), RuntimeError("e3"))
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        result = make_processor(extractor).extract_field("概要", "", "")
+    assert result == ("概要", "", "", "", _empty_usage("field_extract"))
+    assert NO_TEXT_LOG not in caplog.text
+
+
 # ── 項目ごとのルール ──────────────────────────────────────
 TITLE_RULE = (
     "複数のタイトル候補がある場合は、調査全体を最も適切に表す正式なタイトルを1つだけ選んでください。"
@@ -271,3 +317,46 @@ def test_extract_field_reads_multiline_json_after_preamble(monkeypatch):
 
     assert response.startswith("以下が抽出結果です。\n{\n")
     assert (field, value) == ("タイトル", "社会意識調査2020")
+
+
+@pytest.mark.parametrize("records", [[], [{"label": "参考", "fields": {"タイトル": "社会意識調査2015"}}]])
+def test_extract_field_without_text_prompt_is_judged_as_no_text_by_fake_llm(monkeypatch, records):
+    """Text が空の項目では、生成ルールに Text がないことを示す行を加えても Text の欄は空のままで、
+    FakeLLM が Text なしと判定して返した「該当なし」を値とすること。"""
+    fake_llm = FakeLLM()
+    monkeypatch.setattr(litellm, "completion", fake_llm)
+    monkeypatch.setattr(bedrock_extractor._thread_state, "last_usage", None, raising=False)
+    extractor = BedrockExtractor(model_name=HAIKU, tracker=TokenUsageTracker())
+    processor = make_processor(extractor, external_records=records, survey_name="社会意識調査")
+
+    field, value, prompt, response, _ = processor.extract_field("概要", "調査の概要", "")
+
+    assert "- 今回はTextがありません（入力文書に「概要」に該当する記述がありません）。" in prompt
+    assert prompt.endswith("## Text:\n\n\n")
+    assert [c["kind"] for c in fake_llm.calls] == ["field_extract"]
+    assert response == '{"概要": "該当なし"}'
+    assert (field, value) == ("概要", "該当なし")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "本文が含まれていません。抽出対象の文書を貼り付けてください。",
+        'I can\'t see any Text in your message — the "## Text:" section is empty.',
+    ],
+)
+def test_extract_field_without_text_sets_none_marker_for_non_json_reply(monkeypatch, caplog, reply):
+    """Text が空の項目で、LLM が JSON ではなく本文を求める文章で応答した場合は、値を空欄にせず「該当なし」にし、
+    応答は受け取ったまま返すこと。"""
+    fake_llm = FakeLLM()
+    monkeypatch.setattr(fake_llm, "_extract", lambda prompt, target: reply)
+    monkeypatch.setattr(litellm, "completion", fake_llm)
+    monkeypatch.setattr(bedrock_extractor._thread_state, "last_usage", None, raising=False)
+    extractor = BedrockExtractor(model_name=HAIKU, tracker=TokenUsageTracker())
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        field, value, _, response, _ = make_processor(extractor).extract_field("概要", "調査の概要", "")
+
+    assert response == reply
+    assert (field, value) == ("概要", "該当なし")
+    assert NO_TEXT_LOG in caplog.text
