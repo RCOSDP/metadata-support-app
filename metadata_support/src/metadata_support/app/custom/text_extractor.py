@@ -3,7 +3,6 @@ import io
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import fitz
 import pytesseract
@@ -24,17 +23,6 @@ _OCR_PSM = 6  # Page Segmentation Mode 6: Assume a single uniform block of text
 _OCR_MAX_WORKERS = 4
 
 
-class _PathFile:
-    """ローカルパスを Streamlit UploadedFile 互換にする軽量アダプタ。"""
-
-    def __init__(self, path):
-        self.path = Path(path)
-        self.name = self.path.name
-
-    def read(self) -> bytes:
-        return self.path.read_bytes()
-
-
 class PDFTextExtractor:
     """アップロードされた複数のPDFから本文を抽出し、ファイル毎・結合テキストを返す。"""
 
@@ -48,17 +36,8 @@ class PDFTextExtractor:
         # {ファイル名: [1ページ目の生テキスト, 2ページ目, ...]}（根拠情報のページ番号算出用）
         self.all_page_texts: dict[str, list[str]] = {}
         self.combined_text: str = ""
-
-    @classmethod
-    def from_paths(cls, paths):
-        """PDFファイルパスのリスト（str または Path）から PDFTextExtractor を生成する。
-
-        例:
-            all_pdf_bytes, all_full_texts, combined_text = (
-                PDFTextExtractor.from_paths(["/path/to/a.pdf", "/path/to/b.pdf"]).extract()
-            )
-        """
-        return cls([_PathFile(p) for p in paths])
+        # OCR を含めてもテキストを読み取れなかったファイル（白紙の PDF など）
+        self.files_without_text: list[str] = []
 
     def extract(self):
         """全PDFをファイル名順に読み込み、テキスト抽出・正規化を行う。
@@ -68,20 +47,29 @@ class PDFTextExtractor:
           - all_full_texts: {ファイル名: 正規化済みテキスト}
           - combined_text: 全テキストを改行で連結し、連続改行を圧縮したもの
 
-        ページ毎の生テキストは `self.all_page_texts` に保持する（戻り値は従来通り3要素）。
+        ページ毎の生テキストは `self.all_page_texts` に保持する。
+        OCR を含めてもテキストを読み取れなかったファイルは `self.files_without_text` に入れる。
         """
         for uploaded_file in sorted(self.uploaded_files, key=lambda f: f.name):
             pdf_bytes = uploaded_file.read()
             self.all_pdf_bytes[uploaded_file.name] = pdf_bytes
             page_texts = self._extract_pdf_pages(pdf_bytes)
             full_text = "".join(page_texts)
-            if self._is_garbled(full_text):
+            ocr_reason = self._ocr_reason(full_text)
+            if ocr_reason:
                 logger.warning(
-                    "OCR_FALLBACK | file=%s | reason=garbled_text | original_chars=%d",
-                    uploaded_file.name, len(full_text),
+                    "OCR_FALLBACK | file=%s | reason=%s | original_chars=%d",
+                    uploaded_file.name, ocr_reason, len(full_text),
                 )
-                page_texts = self._extract_pdf_pages_ocr(pdf_bytes, uploaded_file.name)
-                full_text = "\n\n".join(page_texts)
+                try:
+                    page_texts = self._extract_pdf_pages_ocr(pdf_bytes, uploaded_file.name)
+                    full_text = "\n\n".join(page_texts)
+                except Exception as e:
+                    # OCR を実行できない場合（tesseract がない環境など）は、PyMuPDF で抽出したテキストのまま続ける
+                    logger.error("OCR_ERROR | file=%s | error=%s", uploaded_file.name, e)
+            if not full_text.strip():
+                logger.warning("TEXT_NOT_EXTRACTED | file=%s", uploaded_file.name)
+                self.files_without_text.append(uploaded_file.name)
             self.all_page_texts[uploaded_file.name] = page_texts
             full_text = TextPreprocessor.strip_survey_questions(full_text, uploaded_file.name)
             full_text = TextPreprocessor.normalize_pdf_text(full_text, uploaded_file.name)
@@ -100,6 +88,19 @@ class PDFTextExtractor:
             return [page.get_text() for page in doc]
         finally:
             doc.close()
+
+    @classmethod
+    def _ocr_reason(cls, text: str) -> str | None:
+        """PyMuPDF で抽出したテキストを OCR でやり直す理由を返す（やり直さない場合は None）。
+
+        - no_text_layer: テキストが空（スキャンした画像だけの PDF など、テキスト層がない）
+        - garbled_text: 文字化けしている
+        """
+        if not text.strip():
+            return "no_text_layer"
+        if cls._is_garbled(text):
+            return "garbled_text"
+        return None
 
     @staticmethod
     def _is_garbled(text: str) -> bool:

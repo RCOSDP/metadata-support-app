@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# (no, name, ddi_path, leaf_element, 現行 METADATA_FIELDS の desc)
+# (no, name, ddi_path, leaf_element, 項目の短い説明)
 FIELDS: list[tuple[int, str, str, str, str]] = [
     (1,  "タイトル",           "stdyDscr->citation->titlStmt->titl",        "titl",          "調査名"),
     (2,  "その他のタイトル",    "stdyDscr->citation->titlStmt->altTitl",     "altTitl",       "タイトルの別名・副題・英訳タイトルなど"),

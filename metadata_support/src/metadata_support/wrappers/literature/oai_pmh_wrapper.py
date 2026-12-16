@@ -2,15 +2,20 @@
 
 import logging
 import time
-from dataclasses import dataclass, field
-from typing import ClassVar, Dict, List, Optional
-from xml.etree import ElementTree as ET
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import requests
+from defusedxml import DefusedXmlException
+from defusedxml import ElementTree as ET
 
-from metadata_support.wrappers.base_wrapper import BaseWrapper
+from metadata_support.app.custom.external_repositories import load_repositories
 
 logger = logging.getLogger(__name__)
+
+# 外部リポジトリの応答を XML として読めないときの例外。defusedxml は、実体の宣言（<!ENTITY>）などを含む XML を
+# DefusedXmlException（ParseError ではない）で拒否するため、両方を同じ「XML として読めない」として扱う
+XML_PARSE_ERRORS = (ET.ParseError, DefusedXmlException)
 
 # OAI-PMH namespaces
 NS = {
@@ -37,76 +42,45 @@ JPCOAR2_NS = {
     "datacite": "https://schema.datacite.org/meta/kernel-4/",
 }
 
-# DDI Codebook 2.5 namespace
-DDI_NS = {
-    "oai": "http://www.openarchives.org/OAI/2.0/",
-    "ddi": "ddi:codebook:2_5",
-}
+# 外部リポジトリ（外部データの検索対象）の設定。config/external_repositories.toml から読み込む（有効なものだけ、記載順）。
+# 各要素は {key: {"key", "display_name", "label", "method", "url", "metadata_prefix", "search_url"（jdcat_api のみ）,
+# "enabled", "extract_survey_name"}}。設定に誤りがあれば、ここで ExternalRepositoriesConfigError を送出する
+# （事前取得のコマンドはエラーで終了し、アプリは画面を開いたときにエラーになる）
+OAI_REPOSITORIES = load_repositories()
 
-# DDI field definitions: (field_name, section, xpath_within_section, multi-value)
-# section: top-level child of stdyDscr that carries xml:lang (citation, stdyInfo, etc.)
-# Special section "codebook" means search from codeBook element directly.
-_DDI_FIELD_DEFS = [
-    ("タイトル",          "citation",     "ddi:titlStmt/ddi:titl",            False),
-    ("その他のタイトル",   "citation",     "ddi:titlStmt/ddi:altTitl",         False),
-    ("作成者",            "citation",     "ddi:rspStmt/ddi:AuthEnty",         False),
-    ("研究助成機関",       "citation",     "ddi:prodStmt/ddi:fundAg",          False),
-    ("研究費番号",         "citation",     "ddi:prodStmt/ddi:grantNo",         False),
-    ("整理番号",          "citation",     "ddi:titlStmt/ddi:IDNo",            True),
-    ("編集者",            "citation",     "ddi:prodStmt/ddi:producer",        False),
-    ("配布者",            "citation",     "ddi:distStmt/ddi:distrbtr",        False),
-    ("寄託者",            "citation",     "ddi:distStmt/ddi:depositr",        False),
-    ("権利情報",          "citation",     "ddi:prodStmt/ddi:copyright",       False),
-    ("バージョン情報",     "citation",     "ddi:verStmt/ddi:version",          False),
-    ("引用上の注意",       "citation",     "ddi:biblCit",                      False),
-    ("URI",              "codebook",     "ddi:holdings",                      True),
-    ("トピック",          "stdyInfo",     "ddi:subject/ddi:topcClas",         True),
-    ("概要",             "stdyInfo",     "ddi:abstract",                      False),
-    ("対象時期",          "stdyInfo",     "ddi:sumDscr/ddi:timePrd",          True),
-    ("調査日",            "stdyInfo",     "ddi:sumDscr/ddi:collDate",         True),
-    ("対象地域",          "stdyInfo",     "ddi:sumDscr/ddi:geogCover",        False),
-    ("観察単位",          "stdyInfo",     "ddi:sumDscr/ddi:anlyUnit",         False),
-    ("母集団",            "stdyInfo",     "ddi:sumDscr/ddi:universe",         False),
-    ("データタイプ",       "stdyInfo",     "ddi:sumDscr/ddi:dataKind",         False),
-    ("時間的設計",         "method",       "ddi:dataColl/ddi:timeMeth",        False),
-    ("データ収集者",       "method",       "ddi:dataColl/ddi:dataCollector",   False),
-    ("サンプリング方法",   "method",       "ddi:dataColl/ddi:sampProc",        True),
-    ("調査方法",          "method",       "ddi:dataColl/ddi:collMode",         False),
-    ("調査機器",          "method",       "ddi:dataColl/ddi:resInstru",        False),
-    ("ウェイト",          "method",       "ddi:dataColl/ddi:weight",           False),
-    ("クリーニング処理",   "method",       "ddi:dataColl/ddi:cleanOps",        False),
-    ("回収率",            "method",       "ddi:anlyInfo/ddi:respRate",         False),
-    ("アクセス権",         "dataAccs",     "ddi:setAvail/ddi:avlStatus",      False),
-    ("データファイルURI",  "dataAccs",     "ddi:setAvail/ddi:accsPlac",       True),
-    ("利用条件",          "dataAccs",     "ddi:useStmt/ddi:conditions",       False),
-    ("関連情報",          "othrStdyMat",  "ddi:relMat",                       False),
-    ("関連文献",          "othrStdyMat",  "ddi:relPubl",                      False),
-]
 
-# Supported repositories
-OAI_REPOSITORIES = {
-    "JDCAT": {
-        "url": "https://jdcat.jsps.go.jp/oai",
-        "label": "人文学・社会科学データカタログ",
-        "metadata_prefix": "jpcoar_1.0",
-        "fetch_mode": "get_record",
-    },
-    "JGSSDDS": {
-        "url": "https://jgssdds.repo.nii.ac.jp//oai",
-        "label": "JGSSデータダウンロードシステム",
-        "metadata_prefix": "jpcoar_1.0",
-    },
-    "RUDA": {
-        "url": "https://ruda.repo.nii.ac.jp/oai",
-        "label": "立教大学データアーカイブ",
-        "metadata_prefix": "jpcoar_2.0",
-    },
-    "CSRDA": {
-        "url": "https://ssjda.iss.u-tokyo.ac.jp/Direct/oai2/",
-        "label": "東京大学社会科学研究所データアーカイブ",
-        "metadata_prefix": "oai_dc",
-    },
-}
+def repository_display_name(key: str) -> str:
+    """外部リポジトリの、画面に表示する名前を返す（display_name がなければ内部の名前のまま）。"""
+    return OAI_REPOSITORIES.get(key, {}).get("display_name", key)
+
+
+def repository_option_label(key: str) -> str:
+    """画面の「検索対象リポジトリ」の選択肢に出す文字列。表示名の後ろに、説明（label）を括弧で付ける。
+
+    設定ファイルで label を省略したリポジトリは、表示名だけにする。
+    """
+    label = OAI_REPOSITORIES.get(key, {}).get("label")
+    name = repository_display_name(key)
+    return f"{name} ({label})" if label else name
+
+
+def oai_getrecord_url(source: str, record_id: str) -> Optional[str]:
+    """外部レコードを OAI-PMH の GetRecord で取得する URL を返す（生成記録に「参照した外部データの URL」として記録する）。
+
+    record_id は、事前取得したリポジトリ（JGSSDDS・RUDA・CSRDA）では「{リポジトリ名}:{OAI 識別子}」、
+    JDCAT では OAI 識別子そのもの。リポジトリが分からない場合や record_id が空の場合は None を返す。
+    """
+    repo = OAI_REPOSITORIES.get(source)
+    if not repo or not record_id:
+        return None
+    prefix = f"{source}:"
+    identifier = record_id[len(prefix):] if record_id.startswith(prefix) else record_id
+    query = urlencode({
+        "verb": "GetRecord",
+        "metadataPrefix": repo["metadata_prefix"],
+        "identifier": identifier,
+    })
+    return f"{repo['url']}?{query}"
 
 
 def _get_text(element, tag: str, ns: dict = NS, lang: str = "ja") -> str:
@@ -277,6 +251,7 @@ def _parse_jpcoar_record(record_el, ns: dict = JPCOAR_NS) -> Optional[Dict]:
     # 概要・回収率: datacite:description (descriptionType は 1.0=Abstract, 2.0=abstract と
     # 大小文字差があるため小文字比較)
     abstract = ""
+    untyped_description = ""
     response_rate = ""
     for el in jpcoar.findall("datacite:description", ns):
         txt = (el.text or "").strip()
@@ -289,8 +264,10 @@ def _parse_jpcoar_record(record_el, ns: dict = JPCOAR_NS) -> Optional[Dict]:
         elif dtype == "response rate":
             if not response_rate:
                 response_rate = txt
-        elif not abstract and not dtype:
-            abstract = txt  # type 未指定なら概要扱い（Abstractが見つかれば上書き）
+        elif not dtype and not untyped_description:
+            untyped_description = txt  # type 未指定の最初の説明
+    # Abstract がなければ、type 未指定の説明を概要として使う（Abstract があれば、記載の順によらず Abstract を優先）
+    abstract = abstract or untyped_description
 
     # 対象時期: dcterms:temporal
     temporal = "; ".join(_get_all_text(jpcoar, "dcterms:temporal", ns))
@@ -397,125 +374,6 @@ def _parse_jpcoar_record(record_el, ns: dict = JPCOAR_NS) -> Optional[Dict]:
     }
 
 
-def _find_ja_section(parent, tag: str, ns: dict = DDI_NS):
-    """Find a child element preferring xml:lang='ja', falling back to first."""
-    xml_lang = "{http://www.w3.org/XML/1998/namespace}lang"
-    sections = parent.findall(tag, ns)
-    for s in sections:
-        if s.attrib.get(xml_lang, "") == "ja":
-            return s
-    return sections[0] if sections else None
-
-
-def _parse_ddi_record(record_el) -> Optional[Dict]:
-    """Parse a single OAI-PMH record with DDI Codebook 2.5 metadata."""
-    header = record_el.find("oai:header", DDI_NS)
-    if header is None:
-        return None
-    identifier = header.findtext("oai:identifier", default="", namespaces=DDI_NS)
-
-    metadata = record_el.find("oai:metadata", DDI_NS)
-    if metadata is None:
-        return None
-    codebook = metadata.find("ddi:codeBook", DDI_NS)
-    if codebook is None:
-        return None
-
-    stdy_dscr = codebook.find("ddi:stdyDscr", DDI_NS)
-    if stdy_dscr is None:
-        return None
-
-    # Cache Japanese sections (citation, stdyInfo, method, dataAccs, othrStdyMat)
-    ja_sections = {}
-    for section_tag in ("citation", "stdyInfo", "method", "dataAccs", "othrStdyMat"):
-        ja_sections[section_tag] = _find_ja_section(
-            stdy_dscr, f"ddi:{section_tag}", DDI_NS
-        )
-
-    # Extract each DDI field
-    fields = {}
-    text_parts = []
-    for field_name, section, xpath, is_multi in _DDI_FIELD_DEFS:
-        if section == "codebook":
-            search_el = codebook
-        else:
-            search_el = ja_sections.get(section)
-        if search_el is None:
-            fields[field_name] = ""
-            continue
-
-        elements = search_el.findall(xpath, DDI_NS)
-        if is_multi:
-            values = []
-            for el in elements:
-                uri = el.attrib.get("URI", "")
-                txt = (el.text or "").strip()
-                values.append(uri if uri and not txt else txt)
-            value = "; ".join(v for v in values if v)
-        else:
-            if elements:
-                el = elements[0]
-                uri = el.attrib.get("URI", "")
-                txt = (el.text or "").strip()
-                value = uri if uri and not txt else txt
-            else:
-                value = ""
-
-        fields[field_name] = value
-        if value:
-            text_parts.append(f"{field_name}: {value}")
-
-    title = fields.get("タイトル", "")
-    if not title:
-        return None
-
-    return {
-        "id": identifier,
-        "title": title,
-        "text": "\n".join(text_parts),
-        "fields": fields,
-    }
-
-
-def fetch_ddi_record(
-    base_url: str,
-    identifier: str,
-    timeout: int = 30,
-) -> Optional[Dict]:
-    """Fetch a single DDI record via OAI-PMH GetRecord."""
-    params = {
-        "verb": "GetRecord",
-        "metadataPrefix": "ddi",
-        "identifier": identifier,
-    }
-    try:
-        resp = requests.get(base_url, params=params, timeout=timeout)
-        resp.raise_for_status()
-    except Exception as e:
-        logger.warning("OAI-PMH GetRecord failed for %s: %s", identifier, e)
-        return None
-
-    try:
-        root = ET.fromstring(resp.content)
-    except ET.ParseError as e:
-        logger.warning("Failed to parse DDI XML for %s: %s", identifier, e)
-        return None
-
-    error = root.find("oai:error", DDI_NS)
-    if error is not None:
-        logger.warning(
-            "OAI-PMH GetRecord error for %s: %s (%s)",
-            identifier, error.text, error.attrib.get("code", ""),
-        )
-        return None
-
-    record_el = root.find("oai:GetRecord/oai:record", DDI_NS)
-    if record_el is None:
-        return None
-
-    return _parse_ddi_record(record_el)
-
-
 def fetch_jpcoar_record(
     base_url: str,
     identifier: str,
@@ -538,7 +396,7 @@ def fetch_jpcoar_record(
 
     try:
         root = ET.fromstring(resp.content)
-    except ET.ParseError as e:
+    except XML_PARSE_ERRORS as e:
         logger.warning("Failed to parse jpcoar XML for %s: %s", identifier, e)
         return None
 
@@ -557,19 +415,23 @@ def fetch_jpcoar_record(
     return _parse_jpcoar_record(record_el, ns=ns)
 
 
-def fetch_oai_records(
+def fetch_oai_records_with_status(
     base_url: str,
     metadata_prefix: str = "oai_dc",
     max_records: Optional[int] = 100,
     timeout: int = 60,
-) -> List[Dict]:
-    """
-    Fetch records from an OAI-PMH endpoint using ListRecords.
+) -> Tuple[List[Dict], bool]:
+    """OAI-PMH の ListRecords でレコードを取得し、(レコード, 全件を取得できたか) を返す。
 
-    Uses resumptionToken for pagination. If ``max_records`` is None, fetch all
-    records exposed by the endpoint.
+    全件を取得できたか:
+      - True : resumptionToken がなくなるまで取得できた（max_records を指定した場合はその件数に達した）。
+               該当するレコードがない（OAI-PMH のエラー noRecordsMatch）場合も、0 件で True とする
+      - False: 途中で止まった（通信の失敗・タイムアウト、HTTP のエラー、XML として読めない、
+               noRecordsMatch 以外の OAI-PMH のエラー、ListRecords がない、取得済みの resumptionToken が
+               再び返された）。それまでに取得できた分を返す
     """
     records = []
+    seen_tokens: set[str] = set()
     params = {
         "verb": "ListRecords",
         "metadataPrefix": metadata_prefix,
@@ -589,28 +451,33 @@ def fetch_oai_records(
             resp.raise_for_status()
         except Exception as e:
             logger.warning("OAI-PMH request failed for %s: %s", base_url, e)
-            break
+            return records, False
 
         try:
             root = ET.fromstring(resp.content)
-        except ET.ParseError as e:
+        except XML_PARSE_ERRORS as e:
             logger.warning("Failed to parse OAI-PMH XML from %s: %s", base_url, e)
-            break
+            return records, False
 
         # Check for error
         error = root.find("oai:error", NS)
         if error is not None:
+            code = error.attrib.get("code", "")
+            if code == "noRecordsMatch":
+                # 該当するレコードがない（取得は正常に終わっている）
+                return records, True
             logger.warning(
                 "OAI-PMH error from %s: %s (%s)",
                 base_url,
                 error.text,
-                error.attrib.get("code", ""),
+                code,
             )
-            break
+            return records, False
 
         list_records = root.find("oai:ListRecords", NS)
         if list_records is None:
-            break
+            logger.warning("OAI-PMH response from %s has no ListRecords", base_url)
+            return records, False
 
         for record_el in list_records.findall("oai:record", NS):
             parsed = parse_record(record_el)
@@ -621,111 +488,21 @@ def fetch_oai_records(
 
         # Check for resumptionToken
         token_el = list_records.find("oai:resumptionToken", NS)
-        if token_el is None or not (token_el.text or "").strip():
-            break
+        token = (token_el.text or "").strip() if token_el is not None else ""
+        if not token:
+            return records, True
+        # 取得済みのトークンが再び返された場合は、同じページを繰り返し取得し続けないよう止める
+        if token in seen_tokens:
+            logger.warning(
+                "OAI_RESUMPTION_TOKEN_REPEATED | url=%s | records=%d", base_url, len(records),
+            )
+            return records, False
+        seen_tokens.add(token)
         params = {
             "verb": "ListRecords",
-            "resumptionToken": token_el.text.strip(),
+            "resumptionToken": token,
         }
 
-    return records
+    # max_records に達した
+    return records, True
 
-
-@dataclass
-class OaiPmhWrapper(BaseWrapper):
-    """
-    A wrapper to search social science data repositories via OAI-PMH.
-
-    Fetches records from multiple OAI-PMH endpoints, caches them in a
-    local vector store, and returns the most similar records for a given
-    search query (e.g. a paper title).
-
-    For repositories with fetch_mode="get_record" (e.g. JDCAT),
-    specific records are fetched via GetRecord with DDI metadata prefix.
-    The identifiers are specified via ddi_identifiers parameter.
-    """
-
-    name: ClassVar[str] = "oai_pmh"
-
-    repositories: Dict = field(default_factory=lambda: dict(OAI_REPOSITORIES))
-    """Which repositories to query. Keys are repo names, values are config dicts."""
-
-    max_records_per_repo: int = 100
-    """Maximum number of records to fetch from each repository."""
-
-    request_timeout: int = 30
-    """Timeout in seconds for each OAI-PMH HTTP request."""
-
-    ddi_identifiers: List[str] = field(default_factory=list)
-    """OAI-PMH identifiers to fetch via GetRecord (DDI format).
-    Used for repositories with fetch_mode='get_record' (e.g. JDCAT).
-    Example: ['oai:jdcat.jsps.go.jp:00013661']"""
-
-    def external_search(
-        self,
-        text: str,
-        expand: bool = False,
-        limit: Optional[int] = None,
-        **kwargs,
-    ) -> List[Dict]:
-        """
-        Fetch records from all configured OAI-PMH repositories.
-
-        - get_record repos (JDCAT): fetch specific DDI records by identifier
-        - list_records repos (others): fetch all records via ListRecords
-        """
-        all_records = []
-        for repo_name, repo_config in self.repositories.items():
-            fetch_mode = repo_config.get("fetch_mode", "list_records")
-
-            if fetch_mode == "get_record":
-                # Fetch specific DDI records by identifier
-                for ddi_id in self.ddi_identifiers:
-                    logger.info(
-                        "OAI_PMH_DDI_FETCH | repo=%s | identifier=%s",
-                        repo_name, ddi_id,
-                    )
-                    rec = fetch_ddi_record(
-                        base_url=repo_config["url"],
-                        identifier=ddi_id,
-                        timeout=self.request_timeout,
-                    )
-                    if rec:
-                        rec["source_repository"] = repo_name
-                        rec["id"] = f"{repo_name}:ddi:{rec['id']}"
-                        all_records.append(rec)
-                        logger.info(
-                            "OAI_PMH_DDI_FETCH_DONE | repo=%s | id=%s | title=%s",
-                            repo_name, ddi_id, rec.get("title", "")[:80],
-                        )
-                    else:
-                        logger.warning(
-                            "OAI_PMH_DDI_FETCH_FAILED | repo=%s | id=%s",
-                            repo_name, ddi_id,
-                        )
-            else:
-                # Fetch all records via ListRecords (oai_dc)
-                logger.info(
-                    "OAI_PMH_FETCH | repo=%s | url=%s",
-                    repo_name,
-                    repo_config["url"],
-                )
-                records = fetch_oai_records(
-                    base_url=repo_config["url"],
-                    metadata_prefix=repo_config["metadata_prefix"],
-                    max_records=self.max_records_per_repo,
-                    timeout=self.request_timeout,
-                )
-                for rec in records:
-                    rec["source_repository"] = repo_name
-                    rec["id"] = f"{repo_name}:{rec['id']}"
-
-                logger.info(
-                    "OAI_PMH_FETCH_DONE | repo=%s | records=%d",
-                    repo_name,
-                    len(records),
-                )
-                all_records.extend(records)
-
-        logger.info("OAI_PMH_TOTAL_RECORDS | count=%d", len(all_records))
-        return all_records

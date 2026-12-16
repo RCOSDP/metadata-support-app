@@ -53,7 +53,7 @@ def load_or_build_descriptions(
     if os.getenv(_SKIP_ENV):
         logger.warning(
             "%s set; skipping xsd-based description build. "
-            "METADATA_FIELDS はハードコードされた desc のみで起動します。",
+            "保存済みの日本語の説明文がなければ、英語の説明文（ddi_descriptions_en.json）で起動します。",
             _SKIP_ENV,
         )
         if ja_json_path.exists():
@@ -100,7 +100,7 @@ def build_metadata_fields(
     use_llm_summary: bool = True,
 ) -> list[dict]:
     """xsd_parser.FIELDS の構造情報 (no/name/ddi_path) と xsd 由来の説明を合成し、
-    旧 METADATA_FIELDS と同形式の list[dict] を返す。
+    METADATA_FIELDS（config）の形式の list[dict] を返す。
 
     説明の優先順位: ja_description (LLM整形済) > en_description (xsd原文)> 空文字列。
     LLM失敗や AWS 認証切れで ja が取れない場合でも、en (xsd原文) がフォールバックになるため
@@ -234,36 +234,6 @@ def _classify_group_key(ddi_path: str) -> str:
     if parts[0] == "stdyDscr":
         return parts[1] if len(parts) >= 2 else "stdyDscr"
     return parts[0]
-
-
-def apply_to_metadata_fields(
-    metadata_fields: list[dict],
-    *,
-    xsd_path: Path = DEFAULT_XSD_PATH,
-    en_json_path: Path = DEFAULT_EN_JSON_PATH,
-    ja_json_path: Path = DEFAULT_JA_JSON_PATH,
-    force_rebuild: bool = False,
-) -> list[dict]:
-    """METADATA_FIELDS の各 entry の `desc` を ja_description で上書きする (in-place)。
-
-    ja_description が空 or キー無しの項目は既存の desc をそのまま保持する (フォールバック)。
-    """
-    descs = load_or_build_descriptions(
-        xsd_path=xsd_path,
-        en_json_path=en_json_path,
-        ja_json_path=ja_json_path,
-        force_rebuild=force_rebuild,
-    )
-    if not descs:
-        return metadata_fields
-    applied = 0
-    for entry in metadata_fields:
-        new_desc = descs.get(entry.get("name", ""), "").strip()
-        if new_desc:
-            entry["desc"] = new_desc
-            applied += 1
-    logger.info("METADATA_FIELDS: %d/%d 項目に xsd 由来の説明を適用", applied, len(metadata_fields))
-    return metadata_fields
 
 
 def _is_cache_fresh(xsd_path: Path, ja_json_path: Path) -> bool:

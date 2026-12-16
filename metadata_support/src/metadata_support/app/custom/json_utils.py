@@ -18,9 +18,20 @@ class JsonUtils:
                 resp_text = resp_text[:-3]
             resp_text = resp_text.strip()
         resp_text = cls._remove_control_in_strings(resp_text)
-        # 不正なエスケープシーケンスを修正
-        resp_text = re.sub(r'\\u(?![0-9a-fA-F]{4})', r'\\\\u', resp_text)
-        resp_text = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', resp_text)
+        # 不正なエスケープシーケンスを修正（正しいエスケープはそのまま残し、それ以外の \ を \\ にする）。
+        # 先頭から順に「正しいエスケープ」をひとまとまりで読むため、エスケープされた \\ の 2 文字目を
+        # 単独の \ と誤って判定しない
+        resp_text = re.sub(
+            r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\',
+            lambda m: m.group(0) if len(m.group(0)) > 1 else '\\\\',
+            resp_text,
+        )
+        # 正しい JSON は、修復せずにそのまま解析する。以降の修復は配列の応答（項目付与）が途中で切れた場合などの
+        # ためのもので、オブジェクトの応答（再ランキング）に当てると、正しい応答でも「途中で切れた」と判定してしまう
+        try:
+            return json.loads(resp_text), resp_text
+        except json.JSONDecodeError:
+            pass
         # 切り詰められたJSONを修復
         if not resp_text.rstrip().endswith(']'):
             last_complete = resp_text.rfind('},')
@@ -42,8 +53,7 @@ class JsonUtils:
                 err_msg = str(je).lower()
                 if 'control character' in err_msg and je.pos > 0:
                     resp_text = resp_text[:je.pos] + ' ' + resp_text[je.pos + 1:]
-                elif 'escape' in err_msg and je.pos > 0:
-                    resp_text = resp_text[:je.pos] + '\\' + resp_text[je.pos:]
+                # 不正なエスケープのエラーは起きない（前処理ですべての \ を正しいエスケープにしている）ため、修復は持たない
                 elif ('unterminated' in err_msg) and je.pos > 0:
                     # 閉じクォートがない → 該当オブジェクトを切り捨て
                     last_complete = resp_text.rfind('},', 0, je.pos)

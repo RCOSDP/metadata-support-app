@@ -18,13 +18,40 @@ dependencies = [
     "inflection>=0.5.1",
     "importlib-metadata>=8.7.1",
     "httpx>=0.24.1",
+    "pandas>=2.3",
+    "pillow>=11",
+    "requests>=2.32",
+    "cryptography>=44,<51",
+    "defusedxml>=0.7.1",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.0.2",
+    "pytest-cov>=6",
+    "coverage[toml]>=7.10,<7.17",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["metadata_support/src"]
+
+# 単体テストの C1 網羅率（命令と分岐）の計測。`uv run pytest --cov` で計測する
+[tool.coverage.run]
+branch = true
+source = ["metadata_support/src/metadata_support"]
+omit = [
+    "metadata_support/src/metadata_support/store/*",
+    "metadata_support/src/metadata_support/wrappers/base_wrapper.py",
+    "metadata_support/src/metadata_support/utils/tokens.py",
+]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+exclude_also = [
+    'if __name__ == "__main__":',
+]
+
+[tool.coverage.html]
+directory = "htmlcov"

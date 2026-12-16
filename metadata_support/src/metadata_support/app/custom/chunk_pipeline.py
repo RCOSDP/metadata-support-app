@@ -2,13 +2,9 @@
 
 個別利用したい場合は `ChunkSplitter` / `FieldAnnotator` を直接呼ぶ。
 """
-import logging
-
 from metadata_support.app.custom.chunk_splitter import ChunkSplitter
 from metadata_support.app.custom.field_annotator import FieldAnnotator
 from metadata_support.app.custom.page_mapping import map_chunks_to_pages
-
-logger = logging.getLogger(__name__)
 
 
 class ChunkPipeline:
@@ -18,13 +14,13 @@ class ChunkPipeline:
       - all_full_texts: {ファイル名: 正規化済みテキスト}
       - llm_processor: `split_text` / `annotate_chunks` を持つ LLMProcessor
       - field_groups: FIELD_GROUPS
-      - batch_size, max_workers, excluded_group_names: FieldAnnotator 用の調整値
+      - batch_size, max_workers, excluded_fields: FieldAnnotator 用の調整値
       - all_page_texts: {ファイル名: [ページ毎の生テキスト]}（省略可。ページ番号算出用）
 
     出力（`run()` の戻り値）:
       ChunkSplitter と FieldAnnotator の結果を統合した dict。含まれるキー:
       - split_chunks_map, split_text_logs, split_to_file, split_position_info,
-        file_ordered_chunks, num_splits, total_chunks, file_list
+        file_ordered_chunks, num_splits, total_chunks
       - all_chunks, split_logs
       - file_chunk_pages: {fname: [None, (開始ページ, 終了ページ) | None, ...]}
           file_ordered_chunks と同じく 1-based（先頭はダミーの None）。
@@ -39,7 +35,7 @@ class ChunkPipeline:
         *,
         batch_size: int = 50,
         max_workers: int = 20,
-        excluded_group_names=None,
+        excluded_fields=None,
         all_page_texts: dict[str, list[str]] | None = None,
     ):
         self.all_full_texts = all_full_texts
@@ -48,7 +44,7 @@ class ChunkPipeline:
         self.field_groups = field_groups
         self.batch_size = batch_size
         self.max_workers = max_workers
-        self.excluded_group_names = excluded_group_names or {"外部情報"}
+        self.excluded_fields = excluded_fields
 
     def run(self) -> dict:
         split_result = ChunkSplitter(self.all_full_texts, self.llm_processor).split()
@@ -64,7 +60,7 @@ class ChunkPipeline:
             llm_processor=self.llm_processor,
             batch_size=self.batch_size,
             max_workers=self.max_workers,
-            excluded_group_names=self.excluded_group_names,
+            excluded_fields=self.excluded_fields,
         ).annotate()
 
         return {**split_result, **annotate_result, "file_chunk_pages": file_chunk_pages}

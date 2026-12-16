@@ -83,5 +83,4 @@ class ChunkSplitter:
             "file_ordered_chunks": self.file_ordered_chunks,
             "num_splits": self.num_splits,
             "total_chunks": self.total_chunks,
-            "file_list": self.file_list,
         }

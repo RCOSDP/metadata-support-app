@@ -1,37 +1,83 @@
 import os
 import re
 
-from metadata_support.extract.bedrock_extractor import _BedrockModel
 from metadata_support.ddi_schema import build_field_groups, build_metadata_fields
+from metadata_support.app.custom.paths import REPO_ROOT, default_home_dir, default_oai_db_base_path
+from metadata_support.app.custom.run_log import RunLogStore, S3RunLogStore
 
-# working_dir
-HOME_DIR = "/workspaces/nii-metadata-support"
-OAI_DB_BASE_PATH = os.environ.get("OAI_DB_PATH", "./oai_repo_db")
+# 作業ディレクトリ（生成記録・処理ログと、外部リポジトリのレコードの保存先の基準）。決め方は paths.py を参照
+# - METADATA_SUPPORT_HOME: 作業ディレクトリ。未設定（空）の場合はリポジトリのルート（REPO_ROOT）
+# - OAI_DB_PATH: 外部リポジトリのレコードの保存先。未設定（空）の場合は {作業ディレクトリ}/oai_repo_db
+HOME_DIR = default_home_dir()
+OAI_DB_BASE_PATH = default_oai_db_base_path(HOME_DIR)
+
+# 生成記録（evidence.json）に「テンプレートファイル」として記録するファイル（区分, リポジトリのルートからの相対パス）。
+# 生成のたびに、パス・サイズ・SHA-256 を記録し、どの版で生成したかを特定できるようにする。
+# - 項目定義: codebook.xsd（DDI-Codebook 2.5 のスキーマ。項目の説明文の元）と、そこから作った説明文・項目グループ。
+#   codebook.xsd は、説明文を作り直すかの判定（ddi_schema.runtime の codebook.xsd との更新日時の比較）に
+#   使われないよう、input_documents/def_item ではなく input_documents/codebook に置いている
+# - プロンプト: LLM に渡すプロンプトを組み立てるソースファイル
+# - 変換用テンプレート: TSV（WEKO3）の見出し行の雛形と、トピックの対応表
+TEMPLATE_FILES = [
+    ("項目定義", "input_documents/codebook/codebook.xsd"),
+    ("項目定義", "input_documents/def_item/ddi_descriptions_ja.json"),
+    ("項目定義", "input_documents/def_item/ddi_field_groups.json"),
+    ("プロンプト", "metadata_support/src/metadata_support/app/custom/llm.py"),
+    ("プロンプト", "metadata_support/src/metadata_support/extract/basic_extractor.py"),
+    ("変換用テンプレート", "input_documents/def_item/weko_jdcat22_template.tsv"),
+    ("変換用テンプレート", "input_documents/def_item/cessda_topic_map.csv"),
+]
+
+# 生成記録・処理ログの出力先（環境変数で上書きする）
+# - RUN_LOG_LOCAL_DIR: 作業フォルダの親フォルダ（直下に実行 ID のフォルダを作成する）
+# - RUN_LOG_S3_BUCKET: 出力先の S3 バケット名。未設定（空）の場合は S3 へ出力せず、作業フォルダにのみ出力する
+# - RUN_LOG_S3_REGION: 上記バケットのリージョン
+RUN_LOG_LOCAL_DIR = os.environ.get("RUN_LOG_LOCAL_DIR") or f"{HOME_DIR}/output"
+RUN_LOG_S3_BUCKET = os.environ.get("RUN_LOG_S3_BUCKET", "").strip()
+RUN_LOG_S3_REGION = os.environ.get("RUN_LOG_S3_REGION") or "ap-northeast-1"
+# S3 のキーの先頭（生成記録と処理ログを別のプレフィックスで管理する）
+RUN_LOG_S3_METADATA_PREFIX = "metadata"
+RUN_LOG_S3_LOGS_PREFIX = "logs/process"
+
+
+def build_run_log_store() -> RunLogStore | None:
+    """生成記録・処理ログの転送先を返す。RUN_LOG_S3_BUCKET が未設定の場合は None（S3 へ出力しない）。"""
+    if not RUN_LOG_S3_BUCKET:
+        return None
+    return S3RunLogStore(bucket=RUN_LOG_S3_BUCKET, region=RUN_LOG_S3_REGION)
+
 
 # Models
-MODELS = {
-    "Claude Haiku 4.5": {
-        "model_id": "bedrock/jp.anthropic.claude-haiku-4-5-20251001-v1:0",
-        "region": "ap-northeast-1",
-    },
-    "Claude Sonnet 4.5": {
-        "model_id": "bedrock/jp.anthropic.claude-sonnet-4-5-20250929-v1:0",
-        "region": "ap-northeast-1",
-    },
-    "Claude Sonnet 4.6": {
-        "model_id": "bedrock/jp.anthropic.claude-sonnet-4-6",
-        "region": "ap-northeast-1",
-    },
+# 各モデルの設定
+# - model_id: litellm に渡すモデル ID（Bedrock の推論プロファイル）
+#   - Haiku 5.5・Sonnet 5.5 とも、国内（jp.。東京・大阪のどちらかで処理する）の推論プロファイルを使う
+# - region: 呼び出し元のリージョン（東京）
+# - params: litellm.completion に追加で渡す引数
+#   - Haiku 5.5 は思考（thinking）が既定で有効で、処理時間と出力トークンが約 2 倍になる。処理時間を抑えるため、
+#     無効にする
+#   - Sonnet 5.5 は思考を "disabled" で無効にできない（400 エラー）ため、既定のままにする
+# なお、5.5 のモデルには temperature を指定できない（400 エラー）。そのため、同じ入力でも生成結果が変わることがある。
+_HAIKU_5_5 = {
+    "model_id": "bedrock/jp.anthropic.claude-haiku-5-5",
+    "region": "ap-northeast-1",
+    "params": {"thinking": {"type": "disabled"}},
 }
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
-chunk_model = _BedrockModel(
-            model_name="bedrock/jp.anthropic.claude-haiku-4-5-20251001-v1:0",
-            aws_region="ap-northeast-1",
-        )
-vocab_model = _BedrockModel(
-            model_name="bedrock/jp.anthropic.claude-sonnet-4-6",
-            aws_region="ap-northeast-1",
-        )
+_SONNET_5_5 = {
+    "model_id": "bedrock/jp.anthropic.claude-sonnet-5-5",
+    "region": "ap-northeast-1",
+    "params": {},
+}
+# 画面で選べるモデル（先頭が初期値）。項目ごとの抽出（タイトルの先行生成と、残りの項目）に使う
+MODELS = {
+    "Claude Haiku 5.5": _HAIKU_5_5,
+    "Claude Sonnet 5.5": _SONNET_5_5,
+}
+# 固定のモデル（画面での選択によらない）。トークン数を生成ごとに集計するため、モデルのインスタンスは
+# ここでは作らず、生成のたびにアプリ側で作る（bedrock_extractor.TokenUsageTracker を参照）
+# - CHUNK_MODEL: 調査名の抽出、チャンクへの項目の付与、外部レコードの再ランキング
+# - VOCAB_MODEL: 統制語彙への変換
+CHUNK_MODEL = _HAIKU_5_5
+VOCAB_MODEL = _SONNET_5_5
 
 USE_LLM_SUMMARIZED_DESC = True
 FORCE_REBUILD_DESC = False
@@ -41,48 +87,11 @@ METADATA_FIELDS = build_metadata_fields(
     force_rebuild=FORCE_REBUILD_DESC,
 )
 
-FIELD_NAMES_STR = "\n".join(
-    f"- **{field['name']}**: {field['desc']}" for field in METADATA_FIELDS
-)
+FIELD_GROUPS = build_field_groups(METADATA_FIELDS)
 
-_FIELD_DESC_MAP = {f["name"]: f["desc"] for f in METADATA_FIELDS}
-
-FIELD_GROUPS_FLG = False
-
-if FIELD_GROUPS_FLG:
-    FIELD_GROUPS = [
-        {
-            "name": "書誌・権利",
-            "fields": [
-                "タイトル", "その他のタイトル", "作成者", "概要",
-                "研究助成機関", "研究費番号", "編集者", "配布者", "寄託者",
-                "権利情報", "バージョン情報", "整理番号", "URI", "引用上の注意",
-                "アクセス権", "データファイルURI", "利用条件",
-            ],
-        },
-        {
-            "name": "調査設計・方法",
-            "fields": [
-                "対象時期", "調査日", "対象地域", "観察単位",
-                "母集団", "時間的設計", "データ収集者", "サンプリング方法", "調査方法", "調査機器",
-                "ウェイト", "クリーニング処理", "回収率",
-            ],
-        },
-        {
-            "name": "トピック・データタイプ",
-            "fields": ["トピック", "データタイプ"],
-        },
-        {
-            "name": "外部情報",
-            "fields": ["関連情報", "関連文献"],
-        },
-    ]
-    for _group in FIELD_GROUPS:
-        _group["fields_str"] = "\n".join(
-            f"- **{name}**: {_FIELD_DESC_MAP[name]}" for name in _group["fields"]
-        )
-else:
-    FIELD_GROUPS = build_field_groups(METADATA_FIELDS)
+# チャンクから作らない項目（関連情報は外部データから作り、どちらもチャンクで判定した結果は使わない）。
+# 項目付与では、これらの項目だけのグループを LLM に送らない。グループ名は LLM が付けるため、項目名で判定する
+CHUNK_EXCLUDED_FIELDS = frozenset({"関連情報", "関連文献"})
 
 # 統制語彙
 CONTROLLED_VOCABULARY = {
@@ -129,10 +138,6 @@ CONTROLLED_VOCABULARY = {
             ],
     "アクセス権": ["オープンアクセス","制約付きアクセス","メタデータのみ","エンバーゴ期間中"]
 }
-CONTROLLED_VOCAB_STR = "\n".join(
-    f"- **{field_name}**: {', '.join(vocab_list)}"
-    for field_name, vocab_list in CONTROLLED_VOCABULARY.items()
-)
 VERBATIM_FIELDS = {"トピック", "データタイプ", "サンプリング方法", "調査方法", "アクセス権"}
 
 # 調査票の質問部分を除去

@@ -7,3 +7,6 @@ maxUploadSize = 30
 [client]
 # 画面右上の Deploy ボタンと三点リーダ（Settings 等）メニューを非表示にする
 toolbarMode = "minimal"
+# 想定外の例外が起きても、画面には一般的なメッセージだけを表示する。
+# 例外の種類・メッセージ・スタックトレース（サーバー内のパスやモデル ID などを含む）は、実行ログにだけ出力する
+showErrorDetails = "none"
